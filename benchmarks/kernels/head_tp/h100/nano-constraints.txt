@@ -1,0 +1,10 @@
+torch==2.10.0+cu129
+torchvision==0.25.0+cu129
+torchaudio==2.10.0+cu129
+triton==3.6.0
+flashinfer-python==0.6.6
+nvidia-nvshmem-cu12==3.4.5
+cuda-python==12.9.4
+cuda-bindings==12.9.4
+numpy==2.2.6
+setuptools==80.10.2

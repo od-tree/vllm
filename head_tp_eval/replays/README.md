@@ -1,5 +1,27 @@
 # Qwen3 decode replays
 
+## 1M context profile
+
+`qwen3-1m-v1/` sets the maximum total prompt-plus-output length to
+1,000,000 tokens. It preserves the source output budget, request order,
+arrival times, and prompt token stream. The largest source request needs
+996,596 tokens, so all four workload CSVs match the original-length profile
+byte for byte. The manifest records the 1M limit and the actual required
+context for each workload.
+
+```sh
+python head_tp_eval/frozen_replay.py freeze --max-context 1000000
+python head_tp_eval/frozen_replay.py export issue05 \
+  --bundle head_tp_eval/replays/qwen3-1m-v1 --start 0 --count 16 \
+  --output head_tp_eval/results/qwen3-1m-v1/issue05-first16.jsonl
+```
+
+This is a data limit. The pinned FP8 checkpoint documents a native context
+of 262,144 tokens. Qwen's BF16 1M serving example uses its dedicated
+`config_1m.json` and Dual Chunk Attention. Validate the model configuration,
+attention backend, and KV capacity on every compared server before choosing
+windows above its native limit.
+
 ## Original NanoCP lengths
 
 `qwen3-original-v1/` retains the source prompt and output lengths for every

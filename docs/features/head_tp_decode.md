@@ -18,6 +18,29 @@ routing strategy and apply it to every mode, for example
 on routing even when the attention shapes are identical. Use the real
 checkpoint and its learned router for final performance and quality validation.
 
+### Fresh H100 rentals for the NanoCP comparison
+
+Prefer resuming the prepared instance when the same two GPUs are available.
+For a fresh rental, the [Vast launcher](../../benchmarks/kernels/head_tp/rent_h100.sh)
+defaults to the public CUDA 12.9 / PyTorch 2.10 base pinned by NanoEngine's AE
+Dockerfile. This supplies the base CUDA and EP libraries. Install the remaining
+NanoCP components from the author's recipe, or set `VAST_H100_IMAGE` to a
+registry reference for a prebuilt copy of the full AE image.
+
+```bash
+bash benchmarks/kernels/head_tp/rent_h100.sh --print-image
+bash benchmarks/kernels/head_tp/rent_h100.sh OFFER_ID --bid_price PRICE
+```
+
+Verify NVLink and bidirectional CUDA P2P before starting the benchmark. The
+current DP and Head-TP forks' validated wheel and native extensions use
+PyTorch 2.14 / CUDA 13.0. For a three-way comparison, provision that runtime
+separately on the retained disk and reuse it on subsequent runs. Check the
+additional downloads before installing a fresh runtime. Development runs
+initialize dummy weights on the rental instance.
+
+### Attention builds and serving
+
 Build the Hopper FA3 extension with `VLLM_HEAD_TP_FA3=1` in the build
 environment. Alternatively point `VLLM_FLASH_ATTN_SRC_DIR` at the research
 flash-attention checkout at `8e52178ea7471b6f368032882c018b1d7c9b18bc`

@@ -1,0 +1,64 @@
+diff --git a/vllm/v1/core/head_tp_storage.py b/vllm/v1/core/head_tp_storage.py
+index e685722..806a3d3 100644
+--- a/vllm/v1/core/head_tp_storage.py
++++ b/vllm/v1/core/head_tp_storage.py
+@@ -47,6 +47,10 @@ class PackedKVCoordinator:
+         self.engine = engine
+         self.rank = engine.dp_rank
+         self.manager = engine.scheduler.kv_cache_manager
++        transfer = engine.vllm_config.kv_transfer_config
++        self.manager.packed_dummy_history = bool(transfer and transfer.kv_connector == "DecodeBenchConnector"
++            and transfer.get_from_extra_config("startup_fill",False))
++
+         self.pool = self.manager.block_pool
+         self.group = engine.dp_group
+         self.local = self.manager.coordinator.single_type_managers[0]
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 1644f86..2753ada 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -509,11 +509,11 @@ class KVCacheManager:
+         ):
+             return None
+         if request.request_id == self.packed_request:
+-            if num_new_computed_tokens or num_external_computed_tokens:
++            if num_new_computed_tokens or (num_external_computed_tokens and not getattr(self,"packed_dummy_history",False)):
+                 raise ValueError("packed KV cannot adopt full-head prefix blocks")
+             end = min(
+                 self.max_model_len,
+-                request.num_computed_tokens + num_new_tokens + num_lookahead_tokens,
++                request.num_computed_tokens + num_external_computed_tokens + num_new_tokens + num_lookahead_tokens,
+             )
+             if end > self.packed_capacity:
+                 return None
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 72b6691..8c6bc98 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1760,6 +1760,8 @@ class Scheduler(SchedulerInterface):
+ 
+                 request = request_queue.pop_request()
+                 self.deferred_waiting.discard(request)
++                logger.info("frozen admission prompt=%d history=%d chunk=%d external=%d",request.num_prompt_tokens, num_computed_tokens, num_new_tokens,num_external_computed_tokens)
++
+                 self.running.append(request)
+                 if num_external_computed_tokens > 0:
+                     # load_kv_async is False here
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index ba49e28..b620539 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -363,7 +363,12 @@ class EngineCore:
+         if decode_options(vllm_config) is not None:
+             if (
+                 not vllm_config.use_v2_model_runner
+-                or vllm_config.kv_transfer_config is not None
++                or (vllm_config.kv_transfer_config is not None and not (
++                    vllm_config.kv_transfer_config.kv_connector == "DecodeBenchConnector"
++                    and vllm_config.kv_transfer_config.get_from_extra_config("startup_fill",False)
++                    and not scheduler_kv_cache_config.needs_kv_cache_zeroing
++                    and len(scheduler_kv_cache_config.kv_cache_groups)==1
++                ))
+             ):
+                 raise ValueError("packed head-TP requires V2 with worker-local KV")
+         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks

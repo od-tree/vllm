@@ -1,0 +1,85 @@
+diff --git a/csrc/nanodeploy/sequence/sequence.h b/csrc/nanodeploy/sequence/sequence.h
+index d7d4819..0527562 100644
+--- a/csrc/nanodeploy/sequence/sequence.h
++++ b/csrc/nanodeploy/sequence/sequence.h
+@@ -1,3 +1,4 @@
++#include <array>
+ #pragma once
+ 
+ #include <atomic>
+diff --git a/nanodeploy/engine/ray_executor.py b/nanodeploy/engine/ray_executor.py
+index ec42b91..a3bf4eb 100755
+--- a/nanodeploy/engine/ray_executor.py
++++ b/nanodeploy/engine/ray_executor.py
+@@ -178,7 +178,7 @@ class RayExecutor:
+             logger.info(f"--- scheduling node: {target_node_id} ---")
+ 
+             pg = placement_group(
+-                bundles=[{"CPU": 0.1, "GPU": 1.0} for _ in range(8)],
++                bundles=[{"CPU": 0.1, "GPU": 1.0} for _ in range(min(workers_per_node, config.attn_world_size-node_idx*workers_per_node))],
+                 strategy="STRICT_PACK",
+                 name=f"pg-node-{node_ids[node_idx]}",
+                 _soft_target_node_id=target_node_id,
+@@ -454,6 +454,8 @@ class RayExecutor:
+         self._execution_boundary.reset()
+ 
+     def init_rpc_endpoint(self):
++        if not self.config.use_dlslime_rpc:
++            return 0
+         info = self.endpoint.init_server_endpoint()
+         client_info = self.collective_rpc("init_rpc_endpoint", (info,))
+         self.endpoint.connect(client_info)
+diff --git a/nanodeploy/layers/attention.py b/nanodeploy/layers/attention.py
+index 03d9767..4f13dff 100755
+--- a/nanodeploy/layers/attention.py
++++ b/nanodeploy/layers/attention.py
+@@ -1,4 +1,7 @@
+-import flash_mla
++try:
++    import flash_mla
++except ModuleNotFoundError:
++    flash_mla = None  # unused by GQA
+ import torch
+ 
+ from flash_attn_interface import flash_attn_varlen_func, flash_attn_with_kvcache
+diff --git a/nanodeploy/worker/cache.py b/nanodeploy/worker/cache.py
+index 28c3775..e9dc86c 100755
+--- a/nanodeploy/worker/cache.py
++++ b/nanodeploy/worker/cache.py
+@@ -189,9 +189,7 @@ class CacheContext:
+         assert self.num_local_kvcache_blocks > 0
+ 
+         available_nics = dlslime.available_nic()
+-        selected_nic_idx = dist.get_rank() % len(available_nics)
+-        self.selected_nic = available_nics[selected_nic_idx]
+-        assert self.selected_nic
++        self.selected_nic = available_nics[dist.get_rank() % len(available_nics)] if available_nics else None
+ 
+         self.endpoints = {}
+         self.num_remote_kvcache_blocks = {}
+diff --git a/nanodeploy/worker/mla_metadata.py b/nanodeploy/worker/mla_metadata.py
+index ca55c4d..bc8b5c0 100644
+--- a/nanodeploy/worker/mla_metadata.py
++++ b/nanodeploy/worker/mla_metadata.py
+@@ -1,4 +1,7 @@
+-import flash_mla
++try:
++    import flash_mla
++except ModuleNotFoundError:
++    flash_mla = None  # unused by GQA
+ import torch
+ 
+ 
+diff --git a/nanodeploy/worker/model_runner.py b/nanodeploy/worker/model_runner.py
+index 430d609..e6aa1ed 100755
+--- a/nanodeploy/worker/model_runner.py
++++ b/nanodeploy/worker/model_runner.py
+@@ -529,6 +529,8 @@ class ModelRunner:
+         self.config.num_kvcache_blocks = num_kvcache_blocks
+         cache_context = get_cache_context()
+         cache_context.allocate_kvcache(num_kvcache_blocks)
++        if self.config.dummy_prefill:
++            cache_context.kv_cache.fill_(0.015)
+         layer_id = 0
+         for module in self.model.modules():
+             allocated = False

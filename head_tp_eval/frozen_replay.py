@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DEFAULT = HERE / "replays" / "qwen3-v1"
 ORIGINAL = HERE / "replays" / "qwen3-original-v1"
+ONE_MILLION = HERE / "replays" / "qwen3-1m-v1"
 SOURCES = {
     "short": "sharegpt4o-mixed-random-60k.csv",
     "issue01": "sharegpt4o-random_geminiissue_r0.01_n60000_60k.csv",
@@ -24,6 +25,7 @@ SOURCES = {
 }
 SOURCE_REV = "8abce29fe3ba0af3cd785b5e533b5b4b22ae70d5"
 CONTEXT = 262144
+CONTEXT_1M = 1_000_000
 SEED = 20261122
 
 
@@ -47,8 +49,11 @@ def compressed_writer(path):
         yield csv.writer(stream, lineterminator="\n")
 
 
-def freeze(source, dest, *, original_lengths=False):
-    context_limit = None if original_lengths else CONTEXT
+def freeze(source, dest, *, original_lengths=False, max_context=None):
+    if max_context is not None and (original_lengths or max_context < 2):
+        raise ValueError("max_context must be at least 2 and requires bounded lengths")
+    context_limit = None if original_lengths else (max_context or CONTEXT)
+    track_required = original_lengths or max_context is not None
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         root = Path(tmp) / "bundle"
@@ -67,8 +72,8 @@ def freeze(source, dest, *, original_lengths=False):
             ),
             "workloads": {},
         }
-        if original_lengths:
-            manifest["profile"] = "original"
+        if track_required:
+            manifest["profile"] = "original" if original_lengths else "bounded"
             manifest["required_context"] = 0
         for name, filename in SOURCES.items():
             original = subprocess.check_output(
@@ -134,7 +139,7 @@ def freeze(source, dest, *, original_lengths=False):
                 clipped=clipped,
                 input_tokens=tokens,
             )
-            if original_lengths:
+            if track_required:
                 manifest["workloads"][name]["required_context"] = required_context
                 manifest["required_context"] = max(
                     manifest["required_context"], required_context
@@ -208,10 +213,16 @@ def main():
         "--source", type=Path, default=HERE.parents[1] / "NanoEngine/ae_scripts/dataset"
     )
     build.add_argument("--dest", type=Path)
-    build.add_argument(
+    lengths = build.add_mutually_exclusive_group()
+    lengths.add_argument(
         "--original-lengths",
         action="store_true",
         help="Keep every source prompt and output length.",
+    )
+    lengths.add_argument(
+        "--max-context",
+        type=int,
+        help="Limit input plus output tokens, preserving the source output budget.",
     )
     cut = subs.add_parser("export")
     cut.add_argument("workload", choices=SOURCES)
@@ -222,8 +233,22 @@ def main():
     cut.add_argument("--two-rank-overlay", type=Path)
     args = parser.parse_args()
     if args.action == "freeze":
-        dest = args.dest or (ORIGINAL if args.original_lengths else DEFAULT)
-        freeze(args.source, dest, original_lengths=args.original_lengths)
+        dest = args.dest
+        if dest is None:
+            if args.original_lengths:
+                dest = ORIGINAL
+            elif args.max_context == CONTEXT_1M:
+                dest = ONE_MILLION
+            elif args.max_context is not None:
+                dest = DEFAULT.parent / f"qwen3-context-{args.max_context}-v1"
+            else:
+                dest = DEFAULT
+        freeze(
+            args.source,
+            dest,
+            original_lengths=args.original_lengths,
+            max_context=args.max_context,
+        )
     else:
         export(
             args.bundle,
