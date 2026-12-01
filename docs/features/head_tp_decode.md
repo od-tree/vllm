@@ -587,3 +587,40 @@ rounds. There were zero lease confirmations during all three stable mixed
 decode windows. The pinned test and a separate run using automatic owner
 routing both packed at position zero and matched the reference output token
 hashes. Automatic routing was a correctness check; the timings use fixed owners.
+
+### Rank-local single-head KV page prototype
+
+The prototype uses one allocator page per KV head per 256-token block.
+At BF16 and head dimension 128 this occupies 128 KiB per attention layer
+(K and V together). Group zero is padding. An aligned allocation of four
+consecutive pages has exactly the LBHNC bytes of a native full-head block.
+On fragmentation, the allocator can satisfy the same request from individually
+free pages. Its request table retains the global head number and chronological
+block order. Releasing selected heads leaves the surviving physical IDs intact.
+The caller must wait for outstanding reads and copies before releasing pages.
+
+The isolated single-layer entry point is
+`benchmarks/kernels/head_tp/bench_head_pages.py`. It compares the native
+full-page layout, aligned head pages, and fragmented head pages at equal total
+pool capacity using the same input digest. Fragmentation is produced by
+releasing half the heads of a live allocation. The aligned path uses the native
+GQA block table and cache writer. If any request has scattered pages, one
+varlen FA call handles the batch using one row per request/head. Chunked and
+mixed queries are reordered by head, then returned to token-major order.
+The worker constructs slots and page tables before graph capture.
+
+For a later H100 run:
+
+```bash
+python benchmarks/kernels/head_tp/bench_head_pages.py --device cuda:0 \
+  --case all --decode-length 109102 \
+  --output benchmarks/kernels/head_tp/results/single-head-pages/h100.json
+```
+
+The benchmark checks current writes and chronological attention against FP32.
+CUDA timing uses separate graphs for KV writes, attention (including query
+reordering if needed), and the combined operation. Timings exclude projection,
+scheduling and batch metadata construction; setup time is reported separately.
+CPU mode provides a paged reference execution for address validation. This
+prototype has exclusive request ownership; the serving allocator, prefix cache,
+cross-rank migration and asynchronous retirement remain separate integration work.
