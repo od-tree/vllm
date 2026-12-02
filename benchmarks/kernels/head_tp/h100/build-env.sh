@@ -33,6 +33,10 @@ fetch nano nano-infra/NanoEngine 8abce29fe3ba0af3cd785b5e533b5b4b22ae70d5
 fetch slime nano-infra/DLSlime 4f1fce6a45e3310cbc80f474f0264e4fa88b1f5e
 git -C vllm apply "$PWD/bench/patches/dummy-compat.patch"
 git -C nano apply --ignore-space-change "$PWD/bench/patches/nano-adapt.patch"
+head_pages_patch="$PWD/vllm/cmake/external_projects/patches/head_tp_per_head_pages.patch"
+if [[ -f "$head_pages_patch" ]] && ! git -C fa3 apply --reverse --check "$head_pages_patch" 2>/dev/null; then
+    git -C fa3 apply "$head_pages_patch"
+fi
 git -C fa3 submodule update --init --depth 1 csrc/cutlass
 
 # Preserve the original image's Torch 2.10/CUDA 12.9 stack for NanoCP.

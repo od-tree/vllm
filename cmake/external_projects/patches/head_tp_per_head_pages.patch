@@ -1,0 +1,209 @@
+diff --git a/hopper/flash.h b/hopper/flash.h
+index a748e54..57fc341 100644
+--- a/hopper/flash.h
++++ b/hopper/flash.h
+@@ -120,6 +120,7 @@ struct Flash_fwd_params : public Qkv_params {
+     // Paged KV cache
+     int * __restrict__ page_table;
+     index_t page_table_batch_stride;
++    index_t page_table_head_stride;  // 0 for native full-head pages
+     int page_size;
+     int num_pages;
+     bool pagedkv_tma;
+diff --git a/hopper/flash_api.cpp b/hopper/flash_api.cpp
+index 7ad1d08..5573d6f 100644
+--- a/hopper/flash_api.cpp
++++ b/hopper/flash_api.cpp
+@@ -793,6 +793,8 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
+         bool prepared_row_splits
+         ) {
+ 
++    CHECK_DEVICE(q);
++    auto device_guard = make_cuda_guard_from_tensor(q);
+     auto dprops = get_device_prop();
+     bool is_sm8x = dprops->major >= 8;
+     STD_TORCH_CHECK(is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
+@@ -807,7 +809,7 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
+     STD_TORCH_CHECK(k.scalar_type() == q_type, "query and key must have the same dtype");
+     STD_TORCH_CHECK(v.scalar_type() == q_type, "query and value must have the same dtype");
+ 
+-    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
++    CHECK_DEVICE(k); CHECK_DEVICE(v);
+ 
+     STD_TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+     STD_TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+@@ -848,12 +850,26 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
+     int num_heads = q.size(-2);
+     int const head_size = q.size(-1);
+     int const head_size_v = v.size(-1);
+-    int const max_num_pages_per_seq = !paged_KV ? 0 : page_table.size(1);
++    const bool head_pages = paged_KV && page_table.dim() == 3;
++    if (head_pages) {
++        STD_TORCH_CHECK(dprops->major == 9 && q_type == ScalarType::BFloat16 &&
++                        head_size == 128 && head_size_v == 128 && !k_new_ && !v_new_ && !q_v_,
++                        "Per-head page tables require SM90 BF16/d128 forward with separately written KV");
++        STD_TORCH_CHECK(seqused_k_.has_value() && cp_world_size == 1,
++                        "Per-head paging requires per-row cache lengths and local attention execution");
++        STD_TORCH_CHECK(page_table.get_device_index() == q.get_device_index() &&
++                        k.get_device_index() == q.get_device_index() && v.get_device_index() == q.get_device_index(),
++                        "Per-head page table and cache must be on the query device");
++        STD_TORCH_CHECK(page_table.size(1) > 0 && page_table.stride(1) > 0 &&
++                        k.size(-2) == 1 && v.size(-2) == 1,
++                        "Expected [batch, kv_heads, blocks] and one physical KV head per page");
++    }
++    int const max_num_pages_per_seq = !paged_KV ? 0 : page_table.size(-1);
+     int const num_pages = !paged_KV ? 0 : k.size(0);
+     int const page_size = !paged_KV ? 1 : k.size(1);
+     int const seqlen_k = !max_seqlen_k_.has_value() ? (!paged_KV ? k.size(1) : max_num_pages_per_seq * page_size) : max_seqlen_k_.value();
+     int const total_k = !is_varlen_k ? batch_size * k.size(1) : k.size(0);
+-    int const num_heads_k = k.size(-2);
++    int const num_heads_k = head_pages ? page_table.size(1) : k.size(-2);
+     int const batch_size_k = !paged_KV ? (!is_varlen_k ? k.size(0) : cu_seqlens_k.size(0) - 1) : page_table.size(0);
+     if (!kv_batch_idx_.has_value()) {
+         STD_TORCH_CHECK(batch_size == batch_size_k, "batch_size must be equal to batch_size_k");
+@@ -911,9 +927,16 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
+             CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+         }
+     } else {
+-        CHECK_SHAPE(k, num_pages, page_size, num_heads_k, head_size);
+-        CHECK_SHAPE(v, num_pages, page_size, num_heads_k, head_size_v);
+-        CHECK_SHAPE(page_table, batch_size_k, max_num_pages_per_seq);
++        int const stored_heads = head_pages ? 1 : num_heads_k;
++        CHECK_SHAPE(k, num_pages, page_size, stored_heads, head_size);
++        CHECK_SHAPE(v, num_pages, page_size, stored_heads, head_size_v);
++        if (head_pages) {
++            CHECK_SHAPE(page_table, batch_size_k, num_heads_k, max_num_pages_per_seq);
++            STD_TORCH_CHECK(seqlen_k <= int64_t(max_num_pages_per_seq) * page_size,
++                            "Per-head page table is shorter than max_seqlen_k");
++        } else {
++            CHECK_SHAPE(page_table, batch_size_k, max_num_pages_per_seq);
++        }
+     }
+ 
+     if (seqused_q_.has_value()){
+@@ -976,10 +999,6 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
+     int const seqlen_q_rounded = round_multiple(seqlen_q, 128);
+     int const seqlen_k_rounded = round_multiple(seqlen_k, 128);
+ 
+-    // Otherwise the kernel will be launched from cuda:0 device
+-    // Cast to char to avoid compiler warning about narrowing
+-    auto device_guard = make_cuda_guard_from_tensor(q);
+-
+     Tensor softmax_lse;
+     if (!is_varlen_q) {
+         softmax_lse = torch::stable::new_empty(q, {batch_size, num_heads, seqlen_q}, ScalarType::Float);
+@@ -1017,6 +1036,7 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
+     if (paged_KV) {
+         params.page_table = page_table.mutable_data_ptr<int>();
+         params.page_table_batch_stride = page_table.stride(0);
++        params.page_table_head_stride = head_pages ? page_table.stride(1) : 0;
+     }
+     params.page_size = page_size;
+     params.num_pages = num_pages;
+diff --git a/hopper/flash_fwd_launch_template.h b/hopper/flash_fwd_launch_template.h
+index 105545b..8f55522 100644
+--- a/hopper/flash_fwd_launch_template.h
++++ b/hopper/flash_fwd_launch_template.h
+@@ -136,6 +136,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+         static_cast<ElementS const*>(params.s_aux_ptr),
+         params.cp_world_size, params.cp_rank, params.cp_tot_seqused_k
+     };
++    if constexpr (Arch >= 90) {
++        mainloop_args.page_table_head_stride = params.page_table_head_stride;
++    }
+     typename CollectiveEpilogue::Arguments epilogue_args {
+         static_cast<ElementOut*>(params.o_ptr),
+         {seqlen_q, params.dv, params.h, batch_q, params.num_splits},  // shape_O
+diff --git a/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp b/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+index 2ed58ae..749138a 100644
+--- a/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
++++ b/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+@@ -423,6 +423,7 @@ struct CollectiveMainloopFwdSm90 {
+         int const cp_world_size = 1;
+         int const cp_rank = 0;
+         int const* const cp_tot_seqused_k = nullptr;
++        int64_t page_table_head_stride = 0;
+     };
+ 
+     // Device side kernel params
+@@ -483,6 +484,7 @@ struct CollectiveMainloopFwdSm90 {
+         int cp_world_size = 1;
+         int cp_rank = 0;
+         int const* const cp_tot_seqused_k = nullptr;
++        int64_t page_table_head_stride = 0;
+     };
+ 
+     static Params
+@@ -518,7 +520,10 @@ struct CollectiveMainloopFwdSm90 {
+                 return nullptr;
+             }
+         }();
+-        Tensor mK = make_tensor(make_gmem_ptr(args.ptr_K), args.shape_K, args.stride_K);
++        // Logical KV heads control GQA tiling; TMA describes the actual cache.
++        auto physical_shape_K = args.shape_K;
++        if (args.page_table_head_stride) { get<2>(physical_shape_K) = 1; }
++        Tensor mK = make_tensor(make_gmem_ptr(args.ptr_K), physical_shape_K, args.stride_K);
+         TMA_K tma_load_K = [&] {
+             if constexpr (!OnlyQv) {
+                 return make_tma_copy_B_sm90(
+@@ -532,7 +537,7 @@ struct CollectiveMainloopFwdSm90 {
+             }
+         }();
+         Tensor mV = make_tensor(make_gmem_ptr(args.ptr_V),
+-                                make_shape(args.headdim_v, get<0>(args.shape_K), get<2>(args.shape_K), get<3>(args.shape_K)),
++                                make_shape(args.headdim_v, get<0>(physical_shape_K), get<2>(physical_shape_K), get<3>(physical_shape_K)),
+                                 select<1, 0, 2, 3>(args.stride_V));
+         TMA_V tma_load_V = make_tma_copy(
+             GmemTiledCopyKV{},
+@@ -601,7 +606,7 @@ struct CollectiveMainloopFwdSm90 {
+         // (assigning it to params.softcap_val) and pre-multiply softcap_val * log2(e)
+         // (assigning it to params.softmax_scale_log2).
+         return {args.ptr_Q, args.shape_Q, args.stride_Q, shape_Q_packed, stride_Q_packed,
+-                args.ptr_K, args.shape_K, args.stride_K, args.ptr_V, args.headdim_v, args.stride_V,
++                args.ptr_K, physical_shape_K, args.stride_K, args.ptr_V, args.headdim_v, args.stride_V,
+                 args.ptr_K_new, args.shape_K_new, args.stride_K_new, args.ptr_V_new, args.stride_V_new,
+                 args.ptr_Qv, args.stride_Qv, shape_Qv_packed, stride_Qv_packed,
+                 args.ptr_rotary_cos, args.shape_rotary, args.stride_rotary_cos,
+@@ -621,7 +626,7 @@ struct CollectiveMainloopFwdSm90 {
+                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
+                 args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary,
+                 args.ptr_S_aux,
+-                args.cp_world_size, args.cp_rank, args.cp_tot_seqused_k};
++                args.cp_world_size, args.cp_rank, args.cp_tot_seqused_k, args.page_table_head_stride};
+     }
+ 
+     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
+@@ -718,8 +723,9 @@ struct CollectiveMainloopFwdSm90 {
+ 
+         bool const is_varlen_q = Varlen && params.cu_seqlens_q;
+         bool const is_varlen_k = Varlen && params.cu_seqlens_k;
++        int const physical_head = params.page_table_head_stride ? 0 : bidh_kv;
+         auto shape_V = make_shape(params.headdim_v, get<0>(params.shape_K), get<2>(params.shape_K), get<3>(params.shape_K));
+-        Tensor mVt_TMA = params.tma_load_V.get_tma_tensor(shape_V)(_, _, bidh_kv, _);
++        Tensor mVt_TMA = params.tma_load_V.get_tma_tensor(shape_V)(_, _, physical_head, _);
+ 
+         Tensor gVt_TMA = local_tile(domain_offset(make_coord(_0{}, seqlen_info.offset_k + n_offset, _0{}), mVt_TMA), select<1, 2>(TileShape_MNK_PV{}), make_coord(_0{}, _, _));  // (K, N, _, _)
+ 
+@@ -746,7 +752,7 @@ struct CollectiveMainloopFwdSm90 {
+         // tma_partition doesn't handle position_independent_swizzle_tensor correctly, so we need to do it manually
+         auto [tKgK_TMA, tKsK_TMA] = [&] {
+             if constexpr (!OnlyQv) {
+-                Tensor mK_TMA = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, _);
++                Tensor mK_TMA = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, physical_head, _);
+                 // Now add n_offset to update KV gmem pointers
+                 Tensor gK_TMA = local_tile(domain_offset(make_coord(seqlen_info.offset_k + n_offset, _0{}, _0{}), mK_TMA), select<1, 2>(TileShape_MNK{}), make_coord(_, _0{}, _));  // (N, K, _, _)
+                 auto block_tma_K = params.tma_load_K.get_slice(cluster_local_block_id.x);
+@@ -779,11 +785,11 @@ struct CollectiveMainloopFwdSm90 {
+ 
+         using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
+         PagedKVManager_t paged_kv_manager(
+-            params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
++            params.page_table_head_stride ? params.ptr_pagetable + bidh_kv * params.page_table_head_stride : params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
+             params.ptr_K, params.shape_K, params.stride_K,
+             params.ptr_V, params.headdim_v, params.stride_V,
+             params.page_size_divmod, params.blockN_per_page_size_divmod,
+-            bidb_kv, bidh_kv, thread_idx, seqlen_info.seqlen_k - n_offset, seqlen_info.leftpad_k + n_offset, bidb_kv_idx
++            bidb_kv, physical_head, thread_idx, seqlen_info.seqlen_k - n_offset, seqlen_info.leftpad_k + n_offset, bidb_kv_idx
+         );
+ 
+         // Set up for transposing V, only used if Transpose_V

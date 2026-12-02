@@ -46,7 +46,7 @@ environment. Alternatively point `VLLM_FLASH_ATTN_SRC_DIR` at the research
 flash-attention checkout at `8e52178ea7471b6f368032882c018b1d7c9b18bc`
 with `cmake/external_projects/patches/head_tp_step_metadata.patch` applied.
 The vendor checkout at `57db5bb602f200b864acc600c3a50df4a50595c0` already
-includes the same change. The pinned FetchContent build applies the patch automatically. Rebuild the
+includes the same change. The research FetchContent build also applies the per-head page addressing patch. Rebuild the
 FA3 extension when upgrading from the earlier per-layer split interface.
 The operator needs the FA3 `row_split_counts` argument. On the 5090 development
 machine the same distributed path uses FA2 with a single split.
@@ -609,11 +609,25 @@ varlen FA call handles the batch using one row per request/head. Chunked and
 mixed queries are reordered by head, then returned to token-major order.
 The worker constructs slots and page tables before graph capture.
 
-For a later H100 run:
+Pass `--head-indexed` to also run aligned and fragmented caches with the
+head-indexed Hopper FA3 path. Its page table is [request, logical KV head,
+logical block], and its physical K/V each have one head per page. FA3 uses
+the logical KV head count for GQA and scheduler dispatch. The CTA selects
+the table slice for that head and loads physical head zero at the resulting
+page ID. Q/O and query lengths stay in request/token order in both TMA and
+non-TMA paths. The existing two-dimensional table uses its native addressing.
+This prototype targets SM90 BF16/d128 forward with separate KV writes. To
+select it from Python, pass `layout="head_indexed"` to `HeadPageBatch.from_pool`.
+
+Build with `VLLM_HEAD_TP_FA3=1` (the pinned revision includes step metadata
+and FetchContent applies the addressing patch), or apply `cmake/external_projects/patches/head_tp_per_head_pages.patch`
+to the metadata-enabled FA3 source at `57db5bb` and rebuild the extension.
+
+H100 comparison:
 
 ```bash
 python benchmarks/kernels/head_tp/bench_head_pages.py --device cuda:0 \
-  --case all --decode-length 109102 \
+  --case all --head-indexed --decode-length 109102 \
   --output benchmarks/kernels/head_tp/results/single-head-pages/h100.json
 ```
 
@@ -624,3 +638,23 @@ scheduling and batch metadata construction; setup time is reported separately.
 CPU mode provides a paged reference execution for address validation. This
 prototype has exclusive request ownership; the serving allocator, prefix cache,
 cross-rank migration and asynchronous retirement remain separate integration work.
+
+With the rebuilt Hopper BF16/d128 extension, GPU 0 measured the following
+single-layer write-plus-attention CUDA Graph times in microseconds (median
+of three separate runs, 31 replays per timing sample). The second H100 ran
+one replication. The decode and mixed cases include a 109,102-token row.
+
+| Layout and addressing | Prefill | Decode | Mixed |
+| --- | ---: | ---: | ---: |
+| Native full pages | 28.28 | 92.65 | 266.56 |
+| Aligned head pages, native view | 28.19 | 93.03 | 271.07 |
+| Fragmented, expanded FA rows | 43.76 | 92.60 | 205.06 |
+| Aligned, head-indexed FA3 | 27.98 | 93.01 | 269.06 |
+| Fragmented, head-indexed FA3 | 28.04 | 92.64 | 266.89 |
+
+A separate trace matched the forward kernel names and grid/block dimensions
+of the indexed layouts to native in each case. All layouts passed FP32
+attention checks, exact KV checks, and modified-input graph replays. Indexed
+addressing removes the prefill reordering penalty for the tested fragmentation
+pattern. The expanded-row control remains faster for this specific mixed
+batch. These timings exclude serving and table construction.

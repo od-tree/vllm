@@ -13,7 +13,7 @@ class HeadPageBatch:
     """
 
     @classmethod
-    def from_pool(cls, cache, pool, requests, lengths, queries):
+    def from_pool(cls, cache, pool, requests, lengths, queries, *, layout="auto"):
         if len(requests) != len(lengths) or not lengths:
             raise ValueError("expected a nonempty batch of request IDs")
         if cache.size(0) != pool.num_pages:
@@ -22,7 +22,10 @@ class HeadPageBatch:
         blocks = [(n + block - 1) // block for n in lengths]
         maps = [pool.page_table(req) for req in requests]
         aligned = [pool.dense_blocks(req) for req in requests]
-        dense = all(group is not None for group in aligned)
+        if layout not in ("auto", "expanded", "head_indexed"):
+            raise ValueError(f"unknown head page layout {layout!r}")
+        dense = layout == "auto" and all(group is not None for group in aligned)
+        head_indexed = layout == "head_indexed"
         shape = (len(requests),) if dense else (len(requests), pool.num_heads)
         table = torch.zeros((*shape, max(blocks)), dtype=torch.int32)
         for i, (mapping, needed) in enumerate(zip(maps, blocks)):
@@ -35,9 +38,19 @@ class HeadPageBatch:
             else:
                 for h, ids in mapping.items():
                     table[i, h, :needed] = torch.tensor(ids[:needed])
-        return cls(cache, table, dense, pool.num_heads, lengths, queries)
+        return cls(
+            cache,
+            table,
+            dense,
+            pool.num_heads,
+            lengths,
+            queries,
+            head_indexed=head_indexed,
+        )
 
-    def __init__(self, cache, table, dense, num_heads, lengths, queries):
+    def __init__(
+        self, cache, table, dense, num_heads, lengths, queries, *, head_indexed=False
+    ):
         if (
             len(lengths) != len(queries)
             or not lengths
@@ -55,7 +68,13 @@ class HeadPageBatch:
         self.lengths = tuple(lengths)
         self.queries = tuple(queries)
         self.max_k, self.max_q = max(lengths), max(queries)
-        self.reorder = not dense and self.max_q > 1
+        if dense and head_indexed:
+            raise ValueError(
+                "head-indexed addressing requires single-head physical pages"
+            )
+        self.head_indexed = head_indexed
+        self.expanded = not dense and not head_indexed
+        self.reorder = self.expanded and self.max_q > 1
         device = cache.device
         prefix = (len(lengths),) if dense else (len(lengths), num_heads)
         if (
@@ -72,7 +91,8 @@ class HeadPageBatch:
                 or live.max().item() >= limit
             ):
                 raise ValueError("invalid physical page ID in active context")
-        self.table = table.reshape(-1, table.size(-1)).to(device, torch.int32)
+        fa_table = table.flatten(0, 1) if self.expanded else table
+        self.table = fa_table.to(device, torch.int32)
         slots, order, cu, used = [], [], [0], []
         start = 0
         for row, (n, q) in enumerate(zip(lengths, queries)):
@@ -90,7 +110,7 @@ class HeadPageBatch:
                     )
                 start += q * num_heads
             slots.append(slot.flatten())
-            for _ in range(1 if dense else num_heads):
+            for _ in range(num_heads if self.expanded else 1):
                 cu.append(cu[-1] + q)
                 used.append(n)
         self.slots = torch.cat(slots).to(device)
@@ -131,7 +151,9 @@ class HeadPageBatch:
 
     def attention(self, q, fa_version):
         original_shape = q.shape
-        if not self.dense:
+        if self.head_indexed and q.is_cuda and fa_version != 3:
+            raise ValueError("head-indexed GPU attention needs the patched Hopper FA3")
+        if self.expanded:
             q = q.view(-1, q.size(1) // self.heads, q.size(-1))
             if self.reorder:
                 q = q.index_select(0, self.to_fa)
@@ -163,11 +185,19 @@ class HeadPageBatch:
         outputs = []
         for i, n in enumerate(self.used.tolist()):
             a, b = self.cu[i : i + 2].tolist()
-            ids = self.table[i, : (n + self.block - 1) // self.block].long()
-            k, v = [
-                x[ids].flatten(0, 1)[:n].transpose(0, 1).float()
-                for x in (self.k, self.v)
-            ]
+            blocks = (n + self.block - 1) // self.block
+            if self.head_indexed:
+                ids = self.table[i, :, :blocks].long()
+                k, v = [
+                    x[ids, :, 0, :].flatten(1, 2)[:, :n].float()
+                    for x in (self.k, self.v)
+                ]
+            else:
+                ids = self.table[i, :blocks].long()
+                k, v = [
+                    x[ids].flatten(0, 1)[:n].transpose(0, 1).float()
+                    for x in (self.k, self.v)
+                ]
             mask = torch.arange(n)[None, :] <= torch.arange(n - (b - a), n)[:, None]
             outputs.append(
                 scaled_dot_product_attention(

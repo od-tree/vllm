@@ -39,10 +39,10 @@ else()
   set(_fa_patch_args)
   if("$ENV{VLLM_HEAD_TP_FA3}" STREQUAL "1")
     set(_fa_patch_args PATCH_COMMAND "${CMAKE_COMMAND}"
-        "-DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/patches/head_tp_step_metadata.patch"
+        "-DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/patches/head_tp_per_head_pages.patch"
         -P "${CMAKE_CURRENT_LIST_DIR}/patches/apply_head_tp_metadata.cmake")
     set(_fa_repository "https://github.com/od-tree/flash-attention.git")
-    set(_fa_revision "8e52178ea7471b6f368032882c018b1d7c9b18bc")
+    set(_fa_revision "57db5bb602f200b864acc600c3a50df4a50595c0")
   else()
     set(_fa_repository "https://github.com/vllm-project/flash-attention.git")
     set(_fa_revision "b273a02621d3c94bc747df67204f591b67f38fae")

@@ -60,3 +60,25 @@ def test_reallocated_source_pages_do_not_alias_surviving_heads():
         torch.testing.assert_close(cache[list(source[h])], original[list(source[h])])
     for h in (2, 3):
         torch.testing.assert_close(remote[list(target[h])], original[list(source[h])])
+
+
+def test_head_indexed_mixed_chunk_keeps_native_query_rows():
+    import torch
+
+    from vllm.v1.worker.gpu.head_page_attention import HeadPageBatch
+
+    # Each head changes physical groups across its block boundary.
+    table = torch.tensor([[[2, 5], [7, 3]], [[6, 4], [8, 9]]], dtype=torch.int32)
+    cache = torch.arange(10 * 4 * 2, dtype=torch.float32).reshape(10, 4, 2)
+    batch = HeadPageBatch(cache, table, False, 2, [6, 5], [2, 1], head_indexed=True)
+    assert batch.table.shape == (2, 2, 2)
+    assert batch.cu.tolist() == [0, 2, 3]
+    assert not batch.reorder
+    # Zero Q gives a uniform distribution over the visible prefix.
+    q = torch.zeros(3, 4, 1)
+    out = batch.attention(q, 3)
+    expected = []
+    for row, visible in ((0, 5), (0, 6), (1, 5)):
+        values = cache[table[row].long(), :, 1].flatten(1)[:, :visible]
+        expected.append(values.mean(1).repeat_interleave(2))
+    torch.testing.assert_close(out.squeeze(-1), torch.stack(expected))

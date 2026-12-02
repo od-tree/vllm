@@ -73,7 +73,7 @@ def expected(q, histories, counts):
     return torch.cat(outs)
 
 
-def run(case, specs, device, seed, repeats):
+def run(case, specs, device, seed, repeats, compare_head_indexed=False):
     lengths, counts = map(list, zip(*specs))
     rng = torch.Generator().manual_seed(seed)
     histories = [
@@ -96,12 +96,17 @@ def run(case, specs, device, seed, repeats):
         else 2
     )
     results = {}
-    for mode in ("native", "aligned", "fragmented"):
+    modes = ["native", "aligned", "fragmented"]
+    if compare_head_indexed:
+        if device.type == "cuda" and fa != 3:
+            raise ValueError("head-indexed CUDA comparison requires Hopper FA3")
+        modes.extend(["aligned_indexed", "fragmented_indexed"])
+    for mode in modes:
         cache = torch.full(
             ((2 * total + 1) * H, B, 2 * D), 9.0, dtype=torch.bfloat16, device=device
         )
         pool = HeadPagePool(2 * total + 1, H)
-        if mode == "fragmented":
+        if mode.startswith("fragmented"):
             pool.reserve("occupant", 2 * total)
             pool.release("occupant", (2, 3))
             assert pool.contiguous_groups == 0 and pool.free_pages == total * H
@@ -121,7 +126,16 @@ def run(case, specs, device, seed, repeats):
         else:
             for req, n in zip(ids, blocks):
                 pool.reserve(req, n)
-            batch = HeadPageBatch.from_pool(cache, pool, ids, lengths, counts)
+            layout = (
+                "head_indexed"
+                if mode.endswith("_indexed")
+                else "expanded"
+                if mode == "fragmented"
+                else "auto"
+            )
+            batch = HeadPageBatch.from_pool(
+                cache, pool, ids, lengths, counts, layout=layout
+            )
             maps = [list(zip(*pool.page_table(req).values())) for req in ids]
             assert batch.dense == (mode == "aligned")
         if device.type == "cuda":
@@ -149,6 +163,9 @@ def run(case, specs, device, seed, repeats):
             torch.testing.assert_close(stored.cpu(), kv, atol=0, rtol=0)
         result = dict(
             dense_kernel=batch.dense,
+            head_indexed=batch.head_indexed,
+            fa_rows=batch.cu.numel() - 1,
+            reordered=batch.reorder,
             setup_us=build_us,
             live_request_pages=total * H,
             unused_head_pages=pool.free_pages if mode != "native" else total * H,
@@ -193,6 +210,11 @@ def run(case, specs, device, seed, repeats):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument(
+        "--head-indexed",
+        action="store_true",
+        help="Also test rank-3 page tables (patched FA3 on Hopper)",
+    )
     ap.add_argument("--case", choices=[*CASES, "all"], default="all")
     ap.add_argument(
         "--decode-length",
@@ -216,7 +238,9 @@ def main():
         for name, specs in cases.items():
             if args.decode_length and name in ("mixed", "decode"):
                 specs = [(args.decode_length, 1), *specs[1:]]
-            records.append(run(name, specs, device, args.seed, args.replays))
+            records.append(
+                run(name, specs, device, args.seed, args.replays, args.head_indexed)
+            )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(

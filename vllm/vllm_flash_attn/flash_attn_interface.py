@@ -272,8 +272,10 @@ def flash_attn_varlen_func(
            cu_seqlens_k as the KV offset and seqused_k as the length. Required when
            block_table is given.
         q_v: optional value tensor fused with q. FA3 and FA4 only.
-        block_table: (batch_size, max_blocks_per_seq), dtype torch.int32. Paged KV
-           cache block table. Requires seqused_k.
+        block_table: int32 paged KV table. Requires seqused_k. Shape is
+            (batch_size, max_blocks_per_seq) for whole-head groups. Patched
+            SM90 FA3 also accepts (batch_size, logical_kv_heads, max_blocks_per_seq)
+            for BF16/d128 with one physical head per page and token-major Q/O.
         return_softmax_lse: bool. Whether to also return softmax_lse.
         out: optional tensor to write the output into.
         scheduler_metadata: precomputed scheduling metadata. Not supported by FA2.
@@ -314,6 +316,8 @@ def flash_attn_varlen_func(
             QK^T * scaling (e.g., log of the softmax normalization factor).
 
     """
+    if block_table is not None and block_table.ndim == 3 and fa_version != 3:
+        raise ValueError("head-indexed block_table requires the Hopper FA3 extension")
     assert cu_seqlens_k is not None or seqused_k is not None, (
         "cu_seqlens_k or seqused_k must be provided"
     )
