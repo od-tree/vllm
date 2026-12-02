@@ -83,6 +83,8 @@ class Request:
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
         head_tp_proposed: bool = False,
+        head_tp_members: tuple[int, ...] = (),
+        head_tp_ticket: int = 0,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -204,6 +206,8 @@ class Request:
         self.is_prefill_chunk = False
         self.head_tp_repack_on_resume = False
         self.head_tp_proposed = head_tp_proposed
+        self.head_tp_members = head_tp_members
+        self.head_tp_ticket = head_tp_ticket
 
         # Block-aligned token position of a proven shared prefix worth pinning
         # in the (sparse) prefix cache; 0 means none. Set at admission for
@@ -287,6 +291,8 @@ class Request:
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
             head_tp_proposed=request.head_tp_helper_rank is not None,
+            head_tp_members=request.head_tp_members,
+            head_tp_ticket=request.head_tp_ticket,
         )
 
     def append_output_token_ids(

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.logger import init_logger
+from vllm.v1.head_tp_admission import RankWork
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.perf import PerfStats
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -256,6 +257,7 @@ class SchedulerStats:
 
     # Active context sum, longest context, and packed lease occupancy.
     head_tp_load: tuple[int, int, bool] | None = None
+    head_tp_route_load: tuple[int, RankWork] | None = None
 
 
 @dataclass

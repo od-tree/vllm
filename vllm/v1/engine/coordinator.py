@@ -5,6 +5,7 @@ import multiprocessing
 import multiprocessing.connection
 import time
 import weakref
+from typing import Any
 
 import msgspec.msgpack
 import zmq
@@ -142,7 +143,7 @@ class DPCoordinator:
 class EngineState:
     def __init__(self):
         # [waiting, running, kv_cache_usage]
-        self.request_counts: list[int | float] = [0, 0, 0.0]
+        self.request_counts: list[Any] = [0, 0, 0.0]
 
 
 class DPCoordinatorProc:
@@ -209,7 +210,7 @@ class DPCoordinatorProc:
         stats_changed = False
         last_stats_step = -1
         last_stats_wave = -1
-        last_step_counts: list[list[int | float]] | None = None
+        last_step_counts: list[list[Any]] | None = None
 
         with (
             make_zmq_socket(
@@ -406,6 +407,8 @@ class DPCoordinatorProc:
                         stats[2] = scheduler_stats.kv_cache_usage
                         if scheduler_stats.head_tp_load is not None:
                             stats[3:] = scheduler_stats.head_tp_load
+                            if scheduler_stats.head_tp_route_load is not None:
+                                stats.append(scheduler_stats.head_tp_route_load)
                         stats_changed = True
 
                     # Wave coordination: handle wave completion and start notifications
@@ -457,7 +460,7 @@ class DPCoordinatorProc:
         wave_encoded = msgspec.msgpack.encode((wave, exclude_engine_index))
         socket.send_multipart((EngineCoreRequestType.START_DP_WAVE.value, wave_encoded))
 
-    def _get_engine_counts(self, do_copy=False) -> list[list[int | float]]:
+    def _get_engine_counts(self, do_copy=False) -> list[list[Any]]:
         """Return list of [waiting, running] count lists for each engine."""
         if do_copy:
             return [copy.copy(e.request_counts) for e in self.engines]

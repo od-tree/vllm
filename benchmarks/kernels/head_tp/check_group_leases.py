@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run with torchrun --standalone --nproc-per-node=4. CPU Gloo, no model weights."""
+
+from types import SimpleNamespace
+
+import torch
+import torch.distributed as dist
+
+from vllm import SamplingParams
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.head_tp_storage import PackedKVCoordinator
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.request import Request, RequestStatus
+
+
+class AdmissionManager(SimpleNamespace):
+    requires_packed_kv = KVCacheManager.requires_packed_kv
+
+
+def main():
+    dist.init_process_group("gloo")
+    rank = dist.get_rank()
+    assert dist.get_world_size() == 4
+    pool = BlockPool(16, False, 256)
+    initial_free = pool.get_num_free_blocks()
+    spec = FullAttentionSpec(
+        block_size=256, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    manager = AdmissionManager(
+        block_pool=pool,
+        coordinator=SimpleNamespace(
+            single_type_managers=[SimpleNamespace(block_size=256, kv_cache_spec=spec)]
+        ),
+        max_model_len=3072,
+        packed_request=None,
+        packed_capacity=0,
+    )
+    options = {"enabled": True, "admission": "load", "tp_sizes": [2, 4]}
+    config = SimpleNamespace(
+        additional_config={"head_tp": options},
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=4,
+            data_parallel_external_lb=False,
+            data_parallel_hybrid_lb=False,
+            enable_elastic_ep=False,
+        ),
+    )
+    scheduler = SimpleNamespace(requests={}, running=[], kv_cache_manager=manager)
+    changes = []
+
+    def record_worker_rpc(method, args):
+        assert method == "change_head_tp_layout"
+        assert rank in args[-1]
+        changes.append(args[0])
+
+    engine = SimpleNamespace(
+        scheduler=scheduler,
+        dp_rank=rank,
+        dp_size=4,
+        dp_group=dist.group.WORLD,
+        collective_rpc=record_worker_rpc,
+        publish_dp_lb_stats=True,
+        vllm_config=config,
+    )
+    coordinator = PackedKVCoordinator(engine, options)
+
+    def offer(width):
+        request_id = f"r{rank}"
+        params = SamplingParams(max_tokens=8, extra_args={"head_tp_size": width})
+        scheduler.requests[request_id] = Request(request_id, [1] * 1020, params, None)
+        manager.head_tp_offers[request_id] = None
+
+    if rank in (1, 3):
+        offer(2)
+    coordinator.confirm_offers()
+    assert coordinator.leases[1].members == (1, 0)
+    assert coordinator.leases[3].members == (3, 2)
+    assert pool.get_num_free_blocks() == initial_free - 3
+
+    # A still-queued fallback must release its provisional helper immediately.
+    if rank == 0:
+        req = Request(
+            "optional",
+            [1] * 512,
+            SamplingParams(max_tokens=8),
+            None,
+            head_tp_proposed=True,
+            head_tp_members=(0, 2),
+            head_tp_ticket=9,
+        )
+        scheduler.requests[req.request_id] = req
+        manager.head_tp_offers[req.request_id] = None
+    coordinator.confirm_offers()
+    if rank == 0:
+        work = coordinator.route_work()
+        assert work.dense == 512 and work.tickets == ((0, 9),)
+        req.status = RequestStatus.RUNNING
+        scheduler.running.append(req)
+        assert coordinator.route_work() == work
+        scheduler.running.clear()
+        del scheduler.requests[req.request_id]
+        assert coordinator.route_work().dense == 0
+
+    if rank == 0:
+        offer(4)
+    if rank == 1:
+        scheduler.requests.clear()
+    coordinator.confirm_offers()
+    assert coordinator.leases[0].request is None
+    assert coordinator.leases[3].request == "r3"
+    assert pool.get_num_free_blocks() == initial_free - (3 if rank in (2, 3) else 0)
+
+    # Release the other pair, without re-submitting rank zero's required offer.
+    if rank == 3:
+        scheduler.requests.clear()
+    coordinator.confirm_offers()
+    assert coordinator.leases[0].members == (0, 1, 2, 3)
+    assert pool.get_num_free_blocks() == initial_free - 2
+    if rank == 0:
+        scheduler.requests.clear()
+    coordinator.confirm_offers()
+    assert pool.get_num_free_blocks() == initial_free
+    assert not any(lease.request for lease in coordinator.leases)
+    assert changes == ["pack", "drop", "pack", "drop"]
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

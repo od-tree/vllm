@@ -293,6 +293,48 @@ def test_load_hint_follows_routed_owner_and_respects_live_lease(explicit):
     assert other.head_tp_helper_rank is None
 
 
+def test_joint_route_binds_owner_after_choosing_group():
+    from vllm.v1.head_tp_admission import JointRouter, LoadAdmission, RankWork
+
+    client = _make_dplb_client(4)
+    client.joint_router = JointRouter(4, client=0)
+    client.frontend_admission = LoadAdmission({"split_overhead_us": 0}, 1024)
+    client.head_tp_sizes = (2, 4)
+    client.head_tp_limit = 8192
+    client.vllm_config.model_config = SimpleNamespace(max_model_len=8192)
+    client.vllm_config.cache_config = SimpleNamespace(block_size=256)
+    for rank, length in enumerate((10000, 1000, 1000, 1000)):
+        work = RankWork(length, 0, (), 100, 100)
+        client.lb_engines[rank] = [
+            0,
+            int(rank != 0),
+            0.0,
+            length,
+            length,
+            False,
+            (1, work),
+        ]
+    req = make_request(
+        SamplingParams(max_tokens=8, extra_args={"head_tp_size": 2}), [10] * 4000
+    )
+    assert client.get_core_engine_for_request(req) == client.core_engines[1]
+    assert req.head_tp_members == (1, 2)
+    ticket = req.head_tp_ticket
+    assert client.get_core_engine_for_request(req) == client.core_engines[1]
+    assert req.head_tp_ticket == ticket
+    asyncio.run(
+        DPLBAsyncMPClient.process_engine_outputs(
+            client, EngineCoreOutputs(finished_requests={req.request_id})
+        )
+    )
+    assert client.joint_router.view()[0] == [10000, 1000, 1000, 1000]
+
+    pinned = make_request(SamplingParams(max_tokens=8, extra_args={"head_tp_size": 2}))
+    pinned.data_parallel_rank = 0
+    assert client.get_core_engine_for_request(pinned) == client.core_engines[0]
+    assert pinned.head_tp_members[0] == 0
+
+
 def test_dplb_in_flight_request_stays_on_same_engine():
     client = _make_dplb_client()
     request = make_request(SamplingParams(max_tokens=1))

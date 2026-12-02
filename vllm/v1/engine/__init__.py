@@ -213,6 +213,8 @@ class EngineCoreRequest(
 
     # Advisory only: the engines must reserve both page sets before prefill.
     head_tp_helper_rank: int | None = None
+    head_tp_members: tuple[int, ...] = ()
+    head_tp_ticket: int = 0
 
     @property
     def params(self) -> SamplingParams | PoolingParams:

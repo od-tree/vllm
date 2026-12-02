@@ -34,22 +34,24 @@ HeadTPKVSource = Literal["cpu_pool", "gpu_copy", "none"]
 
 
 def decode_options(config: VllmConfig) -> dict[str, Any] | None:
-    """Options for the two-process Qwen decode path."""
+    """Options for request-level GQA head sharding across DP workers."""
     extra = config.additional_config
     opts = extra.get("head_tp", {}) if isinstance(extra, dict) else {}
     if not isinstance(opts, dict) or not isinstance(opts.get("enabled", False), bool):
         raise ValueError("head_tp must be an object with a boolean enabled field")
+    if opts.get("enabled") and config.parallel_config.data_parallel_size > 2:
+        return {"admission": "load", **opts}
     return opts if opts.get("enabled", False) else None
 
 
 def frontend_load_options(config: VllmConfig) -> dict[str, Any] | None:
-    """Two-rank internal routing with a fixed pair of engines."""
+    """Group admission with internal routing and a fixed DP world."""
     options = decode_options(config)
     parallel = config.parallel_config
     if (
         options
         and options.get("admission") == "load"
-        and parallel.data_parallel_size == 2
+        and parallel.data_parallel_size >= 2
         and not parallel.data_parallel_external_lb
         and not parallel.data_parallel_hybrid_lb
         and not parallel.enable_elastic_ep

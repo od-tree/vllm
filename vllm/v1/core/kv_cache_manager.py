@@ -260,7 +260,15 @@ class KVCacheManager:
             return False
         # A local decode cannot switch later if its output outgrows this pool.
         bound = min(self.max_model_len, request.num_prompt_tokens + request.max_tokens)
-        return request.head_tp_repack_on_resume or bound > self.head_tp_dense_limit
+        explicit = bool(
+            request.sampling_params
+            and (request.sampling_params.extra_args or {}).get("head_tp_size")
+        )
+        return (
+            explicit
+            or request.head_tp_repack_on_resume
+            or bound > self.head_tp_dense_limit
+        )
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""

@@ -216,12 +216,21 @@ class EngineCore:
         # Batch queue for scheduled batches. This enables us to asynchronously
         # schedule and execute batches, and is required by pipeline parallelism
         # to eliminate pipeline bubbles.
-        from vllm.v1.head_tp import decode_options
+        from vllm.v1.head_tp import decode_options, frontend_load_options
 
-        # A layout transition consumes the previous step's committed KV.
+        # Frontend load admission reserves the full packed lease. Its wave
+        # boundary drains queued batches before changing either rank's layout.
+        # Other policies can move committed KV before each scheduler step.
+        async_packed = (
+            vllm_config.scheduler_config.async_scheduling
+            and vllm_config.use_v2_model_runner
+            and vllm_config.parallel_config.pipeline_parallel_size == 1
+            and getattr(self, "publish_dp_lb_stats", False)
+            and frontend_load_options(vllm_config) is not None
+        )
         self.batch_queue_size = (
             1
-            if decode_options(vllm_config) is not None
+            if decode_options(vllm_config) is not None and not async_packed
             else vllm_config.max_concurrent_batches
         )
         self.batch_queue: (
@@ -740,7 +749,7 @@ class EngineCore:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
     def step_with_batch_queue(
-        self,
+        self, *, drain_only: bool = False
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
         """Schedule and execute batches with the batch queue.
         Note that if nothing to output in this step, None is returned.
@@ -765,7 +774,7 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        if not drain_only and self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -2622,6 +2631,7 @@ class DPEngineCoreProc(EngineCoreProc):
         # lockstep-synchronized step counter and wave number.
         counts = self.scheduler.get_request_counts()
         load = None
+        route_work = None
         if self.packed_kv is not None and self.packed_kv.frontend:
             now = time.monotonic()
             if counts == self.last_counts and now < self.next_head_tp_report:
@@ -2633,12 +2643,17 @@ class DPEngineCoreProc(EngineCoreProc):
             load = (
                 sum(lengths),
                 max(lengths, default=0),
-                any(lease.request is not None for lease in self.packed_kv.leases),
+                any(self.dp_rank in lease.members for lease in self.packed_kv.leases),
             )
             self.next_head_tp_report = now + 0.1
-            if counts == self.last_counts and load == self.last_head_tp_load:
+            if self.packed_kv.cost_model.routing != "owner_first":
+                route_work = self.packed_kv.route_work()
+            if (
+                counts == self.last_counts
+                and (load, route_work) == self.last_head_tp_load
+            ):
                 return
-            self.last_head_tp_load = load
+            self.last_head_tp_load = load, route_work
         if counts != self.last_counts or load is not None:
             self.last_counts = counts
             stats = SchedulerStats(
@@ -2647,6 +2662,9 @@ class DPEngineCoreProc(EngineCoreProc):
                 step_counter=self.step_counter,
                 current_wave=self.current_wave,
                 head_tp_load=load,
+                head_tp_route_load=(time.monotonic_ns(), route_work)
+                if route_work is not None
+                else None,
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
@@ -2699,6 +2717,8 @@ class DPEngineCoreProc(EngineCoreProc):
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
+            if self.packed_kv is not None and self.batch_queue:
+                local_unfinished_reqs = True
             self._join_idle_head_tp(executed, was_running, local_unfinished_reqs)
             if not executed:
                 if not local_unfinished_reqs and not self.engines_running:
@@ -2778,6 +2798,16 @@ class DPEngineCoreProc(EngineCoreProc):
         )
         if event is not None and event.item():
             stamp = profile.start()
+            # Both ranks reached the same wave boundary and have already
+            # submitted the matching real or dummy pass. Retire outstanding
+            # results without submitting another pass or advancing the wave.
+            # change_head_tp_layout fences the worker before pages return
+            # to the pool, including on a helper with no local result.
+            while self.batch_queue:
+                outputs, _ = self.step_with_batch_queue(drain_only=True)
+                if outputs:
+                    for output in outputs.items():
+                        self.output_queue.put_nowait(output)
             self.packed_kv.confirm_offers()
             profile.finish("confirm_offers", self.dp_rank, stamp)
             # Publish committed lease changes before an idle engine goes to sleep.

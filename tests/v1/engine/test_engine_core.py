@@ -405,6 +405,16 @@ def test_engine_core_concurrent_batches():
         expected_num_tokens[req_id] += 1
         req_id = (req_id + 1) % 2
 
+    # A layout barrier must deliver the outstanding batch without refilling
+    # the queue, even while the scheduler still has requests.
+    assert len(engine_core.batch_queue) == 1
+    expected_ids = engine_core.batch_queue[-1][1].num_scheduled_tokens
+    outputs, submitted = engine_core.step_with_batch_queue(drain_only=True)
+    assert not submitted
+    assert not engine_core.batch_queue
+    assert outputs is not None
+    assert {item.request_id for item in outputs[0].outputs} == expected_ids.keys()
+
 
 @pytest.mark.parametrize("encoder_only", [True, False])
 def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):

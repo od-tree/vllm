@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1 import head_tp_profile as profile
 from vllm.v1.head_tp import DecodePolicy as DecodePolicy
 from vllm.v1.head_tp import DecodeRow as DecodeRow
@@ -20,6 +21,8 @@ logger = init_logger(__name__)
 
 
 class HeadTPDecode:
+    fixed_pair = True
+
     @classmethod
     def from_runner(cls, runner, options):
         from vllm.distributed.parallel_state import get_dp_group
@@ -31,7 +34,7 @@ class HeadTPDecode:
         parallel = config.parallel_config
         if (
             text.model_type != "qwen3_moe"
-            or runner.dp_size != 2
+            or runner.dp_size < 2
             or parallel.tensor_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
             or runner.speculator is not None
@@ -42,7 +45,7 @@ class HeadTPDecode:
             or len(runner.attn_groups[0]) != 1
         ):
             raise ValueError(
-                "head_tp requires two DP workers, Qwen3 MoE, single-token "
+                "head_tp requires multiple DP workers, Qwen3 MoE, single-token "
                 "decode, one KV group, TP=PP=1 and no microbatching"
             )
         group = runner.attn_groups[0][0]
@@ -55,6 +58,10 @@ class HeadTPDecode:
         policy = options.get("policy_class")
         policy = (resolve_obj_by_qualname(policy) if policy else DecodePolicy)(options)
         dp = get_dp_group()
+        if runner.dp_size > 2:
+            from vllm.v1.worker.gpu.head_tp_group import GroupHeadTPDecode
+
+            cls = GroupHeadTPDecode
         decode = cls(
             [layer.kv_cache for layer in layers],
             text.num_attention_heads,
@@ -98,9 +105,14 @@ class HeadTPDecode:
         self.d = width // 2
         self.half = self.h // 2
         self.q_per_k = q_heads // self.h
-        if self.h % 2 or q_heads % self.h or self.d != 128:
+        if (
+            self.h < 2
+            or (self.fixed_pair and self.h % 2)
+            or q_heads % self.h
+            or self.d != 128
+        ):
             raise ValueError(
-                "head_tp requires grouped query heads, even KV heads and head_dim=128"
+                "Head-TP requires GQA, divisible KV heads and head_dim=128"
             )
         for cache in caches:
             if (
@@ -168,7 +180,7 @@ class HeadTPDecode:
         self.incoming = torch.zeros(1, dtype=torch.bool, device=self.device)
         self.head_ids = torch.arange(self.h, device=self.device, dtype=torch.int32)
 
-    def change_layout(self, action, owner, req_id, packed, dense, position):
+    def change_layout(self, action, owner, req_id, packed, dense, position, members=()):
         """Acknowledge migration before the allocator recycles source pages."""
         self._mapping_key = None
         old = self.physical[owner]
@@ -265,6 +277,7 @@ class HeadTPDecode:
         counts=None,
         mixed=False,
         peer_route=None,
+        routes=None,
         table_revision=None,
     ):
         stamp = profile.start()
@@ -277,6 +290,8 @@ class HeadTPDecode:
         pos = rows[idx].position if idx is not None else -1
         counts = [1] * len(rows) if counts is None else counts
         nq = counts[idx] if idx is not None else 0
+        if routes is not None:
+            peer_route = routes[peer]
         if peer_route is None:
             # Standalone operator callers do not run the vLLM DP handshake.
             routes = [None, None]
@@ -376,7 +391,7 @@ class HeadTPDecode:
         splits = [n for n in counts[:-1] for _ in range(self.h)]
         splits += [1] * ((b - len(rows)) * self.h) + [counts[-1]] * self.half
         stamp = profile.finish("split_plan", self.rank, stamp)
-        self.splits[: len(splits)].copy_(torch.tensor(splits, dtype=torch.int32))
+        async_tensor_h2d(splits, out=self.splits[: len(splits)])
 
         stamp = profile.finish("split_upload", self.rank, stamp)
         self.prepare_decode_metadata(b, return_row=idx)
@@ -408,10 +423,43 @@ class HeadTPDecode:
         self.scheduler_metadata = self.metadata_buffer[: meta.numel()]
         self.scheduler_metadata.copy_(meta)
 
-    def mixed_forward(self, q, k, v, cache, output, scale):
-        """Chunked causal prefill and mixed batches with bounded Q/K/V exchange."""
+    def attend_chunk(self, cache, scale, query, address, pos, kv=None):
         from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 
+        d, g = self.d, self.q_per_k
+        pages = cache.view(-1, self.block, 2 * d)
+        key, value = pages.unsqueeze(2).split(d, dim=-1)
+
+        nq, heads = query.shape[:2]
+        if kv is not None:
+            positions = torch.arange(pos, pos + nq, device=self.device)
+            pages[
+                address[positions // self.block].long(),
+                (positions % self.block)[:, None],
+            ] = kv
+        queries = query.transpose(0, 1).reshape(heads * nq, g, d).contiguous()
+        cu = torch.arange(heads + 1, device=self.device, dtype=torch.int32) * nq
+        out = flash_attn_varlen_func(
+            queries,
+            key,
+            value,
+            max_seqlen_q=nq,
+            cu_seqlens_q=cu,
+            max_seqlen_k=pos + nq,
+            seqused_k=torch.full(
+                (heads,), pos + nq, device=self.device, dtype=torch.int32
+            ),
+            block_table=address[: cdiv(pos + nq, self.block)].T.clone(
+                memory_format=torch.contiguous_format
+            ),
+            softmax_scale=scale,
+            causal=True,
+            fa_version=self.fa_version,
+        )
+        return out.view(heads, nq, g, d).transpose(0, 1)
+
+    def mixed_forward(self, q, k, v, cache, output, scale):
+        """Chunked causal prefill and mixed batches with bounded Q/K/V exchange."""
         rows, counts, idx, table, peer_pos, peer_n = self.mixed_args
         n = counts[idx] if idx is not None else 0
         start = sum(counts[:idx]) if idx is not None else 0
@@ -425,45 +473,15 @@ class HeadTPDecode:
             packet[:n, :, g] = k[sl, self.half :]
             packet[:n, :, g + 1] = v[sl, self.half :]
         remote = self._exchange(packet)
-        pages = cache.view(-1, self.block, 2 * d)
-        key, value = pages.unsqueeze(2).split(d, dim=-1)
-
-        def attend(query, address, pos, kv=None):
-            nq, heads = query.shape[:2]
-            if kv is not None:
-                positions = torch.arange(pos, pos + nq, device=self.device)
-                pages[
-                    address[positions // self.block].long(),
-                    (positions % self.block)[:, None],
-                ] = kv
-            queries = query.transpose(0, 1).reshape(heads * nq, g, d).contiguous()
-            cu = torch.arange(heads + 1, device=self.device, dtype=torch.int32) * nq
-            out = flash_attn_varlen_func(
-                queries,
-                key,
-                value,
-                max_seqlen_q=nq,
-                cu_seqlens_q=cu,
-                max_seqlen_k=pos + nq,
-                seqused_k=torch.full(
-                    (heads,), pos + nq, device=self.device, dtype=torch.int32
-                ),
-                block_table=address[: cdiv(pos + nq, self.block)].T.clone(
-                    memory_format=torch.contiguous_format
-                ),
-                softmax_scale=scale,
-                causal=True,
-                fa_version=self.fa_version,
-            )
-            return out.view(heads, nq, g, d).transpose(0, 1)
-
         output.zero_()
         dest = output.view(-1, h, g, d)
         offset = 0
         for i, (r, num) in enumerate(zip(rows, counts)):
             sl = slice(offset, offset + num)
             if i == idx:
-                dest[sl, : self.half] = attend(
+                dest[sl, : self.half] = self.attend_chunk(
+                    cache,
+                    scale,
                     grouped[sl, : self.half],
                     self.address[self.rank],
                     r.position,
@@ -471,11 +489,15 @@ class HeadTPDecode:
                 )
             else:
                 addr = table[i, :, None] * h + self.head_ids
-                dest[sl] = attend(grouped[sl], addr, r.position)
+                dest[sl] = self.attend_chunk(
+                    cache, scale, grouped[sl], addr, r.position
+                )
             offset += num
         returns = q.new_zeros(width, self.half, g, d)
         if peer_n:
-            returns[:peer_n] = attend(
+            returns[:peer_n] = self.attend_chunk(
+                cache,
+                scale,
                 remote[:peer_n, :, :g],
                 self.address[1 - self.rank],
                 peer_pos,

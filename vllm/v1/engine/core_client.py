@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import queue
-import sys
 import uuid
 import weakref
 from abc import ABC, abstractmethod
@@ -1548,7 +1547,7 @@ class DPAsyncMPClient(AsyncMPClient):
         # [waiting, running, kv_cache_usage] with optional Head-TP context
         # sum, context maximum, and occupied-lease flag.
         # Used only by DPLBAsyncMPClient subclass.
-        self.lb_engines: list[list[int | float]] = [
+        self.lb_engines: list[list[Any]] = [
             [0, 0, 0.0] for _ in self.core_engines
         ]
 
@@ -1791,7 +1790,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         assert len(self.core_engines) > 1
         from vllm.v1.head_tp import frontend_load_options
-        from vllm.v1.head_tp_admission import LoadAdmission
+        from vllm.v1.head_tp_admission import (
+            JointRouter,
+            LoadAdmission,
+            supported_tp_sizes,
+        )
 
         options = frontend_load_options(vllm_config)
         if options is not None:
@@ -1799,7 +1802,14 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             shard_bytes = (
                 2 * text.num_key_value_heads * vllm_config.model_config.get_head_size()
             )
+            self.head_tp_sizes = supported_tp_sizes(
+                len(self.core_engines),
+                text.num_key_value_heads,
+                options.get("tp_sizes"),
+            )
             self.frontend_admission = LoadAdmission(options, shard_bytes)
+            if self.frontend_admission.routing != "owner_first":
+                self.joint_router = JointRouter(len(self.core_engines), client_index)
             self.head_tp_limit = min(
                 vllm_config.model_config.max_model_len,
                 int(options.get("max_context", vllm_config.model_config.max_model_len)),
@@ -1811,6 +1821,79 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         ) // client_count
 
     frontend_admission = None
+    joint_router = None
+
+    async def add_request_async(self, request: EngineCoreRequest) -> None:
+        new_binding = request.request_id not in self.reqs_in_flight
+        try:
+            await super().add_request_async(request)
+        except asyncio.CancelledError:
+            # ADD may already have reached the engine. Keep its owner binding
+            # for the normal abort path, but drop this advisory reservation.
+            if new_binding and self.joint_router is not None:
+                self.joint_router.release(request.request_id)
+            raise
+        except Exception:
+            if new_binding and self.joint_router is not None:
+                self.joint_router.release(request.request_id)
+                engine = self.reqs_in_flight.pop(request.request_id, None)
+                if engine is not None:
+                    self.engine_inflight[engine] -= 1
+            raise
+
+    def _native_route_score(self, rank: int) -> float:
+        waiting, running, usage = self.lb_engines[rank][:3]
+        inflight = self.engine_inflight[self.core_engines[rank]]
+        return max(self.client_count * inflight, waiting + running) + (
+            waiting * 6.0 * max(0.0, usage - 0.5)
+        )
+
+    def _joint_placement(self, request, pinned, native_order, length):
+        router = self.joint_router
+        policy = self.frontend_admission
+        for rank, stats in enumerate(self.lb_engines):
+            if len(stats) > 6:
+                router.observe(rank, *stats[6])
+        loads, available, free = router.view()
+        capacities = [s.capacity for s in router.snapshots]
+        config = self.vllm_config
+        limit = config.model_config.max_model_len
+        budget = min(length + (request.sampling_params.max_tokens or limit), limit)
+        block = config.cache_config.block_size
+        width = (request.sampling_params.extra_args or {}).get("head_tp_size")
+        sizes = (
+            (width,)
+            if width
+            else ((1, *self.head_tp_sizes) if length <= self.head_tp_limit else (1,))
+        )
+        if policy.routing == "weighted_owner_first" and pinned is None:
+            pinned = native_order[0]
+        members = policy.joint_group(
+            loads,
+            length,
+            sizes,
+            pinned=pinned,
+            owner_order=native_order,
+            available=available,
+            free_pages=free,
+            capacity=capacities,
+            token_budget=budget,
+            block_size=block,
+            required=bool(width),
+        )
+        if not members:
+            # Capacity pressure is transient. Let the chosen engine queue a
+            # mandatory request, or admit an ordinary request incrementally.
+            members = (pinned if pinned is not None else native_order[0],)
+        if policy.routing == "shadow":
+            logger.info("Head-TP shadow id=%s members=%s", request.request_id, members)
+        else:
+            request.head_tp_members = members
+            if policy.route_reservations:
+                pages = (budget + block * len(members) - 1) // (block * len(members))
+                request.head_tp_ticket = router.reserve(
+                    request.request_id, members, length, pages
+                )
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
         if request.resumable:
@@ -1823,85 +1906,85 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             # This is for streaming-input session affinity.
             return engine
 
-        # Engines are in rank order.
-        if (eng_index := request.data_parallel_rank) is None and (
-            eng_index := get_late_interaction_engine_index(
+        # A session or explicit rank stays bound to its owner.
+        pinned = request.data_parallel_rank
+        if pinned is None:
+            pinned = get_late_interaction_engine_index(
                 request.pooling_params, len(self.core_engines)
             )
-        ) is None:
-            current_counts = self.lb_engines
-            # TODO use P2C alg for larger DP sizes
-            num_engines = len(current_counts)
-            min_score: float = sys.maxsize
-            eng_index = 0
-            for i in range(num_engines):
-                # Start from client_index to help with balancing when engines
-                # are empty.
-                idx = (self.eng_start_index + i) % num_engines
-                waiting, running, kv_cache_usage = current_counts[idx][:3]
-                # Estimate engine load as the greater of the coordinator's
-                # latest (waiting + running) snapshot and this client's own
-                # in-flight count (scaled by the number of clients). The
-                # in-flight floor is exact and can't be erased by a snapshot
-                # rebind, so a burst spreads round-robin even when snapshots
-                # race with routing decisions; the snapshot raises the score
-                # when other clients or stale requests load the engine.
-                inflight = self.engine_inflight[self.core_engines[idx]]
-                score: float = max(self.client_count * inflight, waiting + running)
-                if waiting:
-                    # Waiting requests are penalized in proportion to KV cache
-                    # pressure: a queue on a KV-bound engine drains slowly, so
-                    # new requests should strongly prefer other engines. With
-                    # low KV usage the queue is transient (e.g. mid-burst) and
-                    # the penalty stays off, preserving exact round-robin.
-                    # Ramps from 0 at <=50% usage to 3x waiting at 100%.
-                    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
-                if score < min_score:
-                    min_score = score
-                    eng_index = idx
-            # Increment local waiting count for better balancing between stats
-            # updates from the coordinator (which happen every 100ms).
-            current_counts[eng_index][0] += self.client_count
-            # Rotate the scan start so that ties (equal scores, e.g. right
-            # after a coordinator stats reset when engines look equally loaded)
-            # don't systematically favor the same engine. This removes the
-            # fixed tie-break bias without affecting load-aware decisions when
-            # scores actually differ.
-            self.eng_start_index = (self.eng_start_index + 1) % num_engines
-
-        request.head_tp_helper_rank = None
+        count = len(self.core_engines)
+        ring = [(self.eng_start_index + i) % count for i in range(count)]
         policy = self.frontend_admission
-        if (
+        eligible = (
             policy is not None
             and request.sampling_params is not None
             and not request.resumable
-        ):
+        )
+        request.head_tp_helper_rank = None
+        request.head_tp_members = ()
+        request.head_tp_ticket = 0
+        if eligible:
             from vllm.utils import length_from_prompt_token_ids_or_embeds
 
             length = length_from_prompt_token_ids_or_embeds(
                 request.prompt_token_ids, request.prompt_embeds
             )
+        if eligible and self.joint_router is not None:
+            order = sorted(ring, key=self._native_route_score)
+            self._joint_placement(request, pinned, order, length)
+        if request.head_tp_members:
+            eng_index = request.head_tp_members[0]
+            if len(request.head_tp_members) > 1:
+                request.head_tp_helper_rank = request.head_tp_members[1]
+        else:
+            eng_index = (
+                pinned
+                if pinned is not None
+                else min(ring, key=self._native_route_score)
+            )
+        if pinned is None:
+            self.lb_engines[eng_index][0] += self.client_count
+            self.eng_start_index = (self.eng_start_index + 1) % count
+
+        if eligible and not request.head_tp_members:
             contexts = [int(s[3]) if len(s) >= 6 else 0 for s in self.lb_engines]
-            occupied = any(len(s) >= 6 and s[5] for s in self.lb_engines)
-            if (
-                not occupied
-                and length <= self.head_tp_limit
-                and policy.suggest(
+            available = [len(s) < 6 or not s[5] for s in self.lb_engines]
+            width = (request.sampling_params.extra_args or {}).get("head_tp_size")
+            if len(contexts) > 2:
+                members = policy.select_group(
                     contexts,
                     eng_index,
                     length,
-                    request.sampling_params.max_tokens
-                    or self.vllm_config.model_config.max_model_len,
+                    (width,) if width else self.head_tp_sizes,
+                    available=available,
+                    required=bool(width),
+                )
+                if members and length <= self.head_tp_limit:
+                    request.head_tp_helper_rank = members[1]
+            elif (
+                all(available)
+                and length <= self.head_tp_limit
+                and (
+                    width
+                    or policy.suggest(
+                        contexts,
+                        eng_index,
+                        length,
+                        request.sampling_params.max_tokens
+                        or self.vllm_config.model_config.max_model_len,
+                    )
                 )
             ):
                 request.head_tp_helper_rank = 1 - eng_index
-                logger.debug(
-                    "Head-TP proposal owner=%d helper=%d prompt=%d contexts=%s",
-                    eng_index,
-                    request.head_tp_helper_rank,
-                    length,
-                    contexts,
-                )
+        if eligible:
+            logger.debug(
+                "Head-TP routing id=%s strategy=%s owner=%d proposed=%s helper=%s",
+                request.request_id,
+                policy.routing,
+                eng_index,
+                request.head_tp_members,
+                request.head_tp_helper_rank,
+            )
         chosen_engine = self.core_engines[eng_index]
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine
@@ -1933,6 +2016,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     ):
         if outputs.finished_requests and self.reqs_in_flight:
             for req_id in outputs.finished_requests:
+                if self.joint_router is not None:
+                    self.joint_router.release(req_id)
                 if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
                     self.engine_inflight[engine] -= 1
 

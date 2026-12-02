@@ -1473,10 +1473,12 @@ class Worker(WorkerBase):
             and self.parallel_config.data_parallel_size > 1
         )
 
-    def change_head_tp_layout(self, action, owner, req_id, packed, dense, position):
+    def change_head_tp_layout(
+        self, action, owner, req_id, packed, dense, position, members=()
+    ):
         runner = self.model_runner
         runner.head_tp_decode.change_layout(
-            action, owner, req_id, packed, dense, position
+            action, owner, req_id, packed, dense, position, members
         )
         if owner == runner.dp_rank and action in ("pack", "unpack"):
             index = runner.req_states.req_id_to_index.get(req_id)

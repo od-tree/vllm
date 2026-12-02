@@ -2059,7 +2059,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     block_tables[0],
                     counts=counts,
                     mixed=not uniform,
-                    peer_route=dp_sync_state.packed_routes[1 - self.dp_rank],
+                    routes=dp_sync_state.packed_routes,
                     table_revision=(
                         None
                         if self.block_tables.has_sliding_window_groups

@@ -148,6 +148,24 @@ class InputProcessor:
         """
         watermarking: bool | None = None
         if isinstance(params, SamplingParams):
+            if params.extra_args and "head_tp_size" in params.extra_args:
+                from vllm.v1.head_tp import frontend_load_options
+                from vllm.v1.head_tp_admission import supported_tp_sizes
+
+                width = params.extra_args["head_tp_size"]
+                config = self.vllm_config
+                options = frontend_load_options(config)
+                if options is None:
+                    raise ValueError(
+                        "head_tp_size requires internal Head-TP load admission"
+                    )
+                sizes = supported_tp_sizes(
+                    config.parallel_config.data_parallel_size,
+                    config.model_config.hf_text_config.num_key_value_heads,
+                    options.get("tp_sizes"),
+                )
+                if type(width) is not int or width not in sizes:
+                    raise ValueError(f"head_tp_size must be one of {sizes}")
             supported_generation_tasks = [
                 task for task in supported_tasks if task in GENERATION_TASKS
             ]

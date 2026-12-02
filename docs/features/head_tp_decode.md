@@ -1,11 +1,9 @@
-# Two-rank head-TP decode for Qwen3 MoE
+# Request-level Head-TP for Qwen3 MoE
 
-The V2 runner can split a Qwen3 MoE request's GQA heads across two DP workers
-during prefill and decode. The request owner runs QKV projection, rotary
-embedding, output projection and MoE. Each rank can lend half of its attention
-heads for one request and simultaneously compute a peer's half-head shard.
-Other requests use full-head local KV. A packed request can start on both
-workers from its first prefill chunk. Mixed and chunked prefill are eager;
+The V2 runner can split one request's GQA heads across a group of DP workers
+from the first prefill chunk through decode. QKV projection, rotary embedding
+and output projection stay on the owner. MoE follows the engine's EP layout.
+Ordinary requests use full-head local KV. Mixed and chunked prefill run eagerly;
 single-token decode supports full model graph replay.
 
 ## Run
@@ -54,7 +52,7 @@ machine the same distributed path uses FA2 with a single split.
 ```bash
 VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=LBHNC \
 vllm serve /path/to/Qwen3-30B-A3B-Instruct-2507-FP8 \
-  --tensor-parallel-size 1 --data-parallel-size 2 --enable-expert-parallel --no-async-scheduling \
+  --tensor-parallel-size 1 --data-parallel-size 2 --enable-expert-parallel --async-scheduling \
   --attention-backend FLASH_ATTN --block-size 256 --max-model-len 4096 \
   --additional-config '{"head_tp":{"enabled":true,"max_context":4096,"admission":"load","tile":"work","max_splits":64}}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
@@ -66,7 +64,13 @@ of KV heads, PP=1 and regular decode. Omit the head_tp configuration for the
 native DPA baseline. For a bounded comparison, set the same graph capture sizes,
 KV page size, EP options and request stream in both runs.
 
-With H KV heads and a B-token page, dense local KV occupies
+With internal DP routing and `admission=load`, V2 can queue the next batch
+while the previous batch is in flight. Both ranks finish the submitted work
+before confirming a packed lease change. The scheduler still considers new
+requests and returns outputs each step. Use `--no-async-scheduling` for the
+synchronous control. Other packed admission paths retain one in-flight batch.
+
+For the two-rank example, with H KV heads and a B-token page, dense local KV occupies
 `ceil(length / B)` pool blocks on the owner. A sharded request occupies
 `ceil(length / (2*B))` blocks **on each participating GPU**. For local head
 `h` and absolute position `t`, the physical page index is `t // (2*B)`,
@@ -78,23 +82,94 @@ slot entries for packed requests refer to the null block. During decode the
 writer routes those tokens to their packed pages. Mixed prefill masks their
 native slot writes. Partial-head pages do not enter the prefix cache.
 
+## Per-request TP widths on a multi-rank DP deployment
+
+Use Qwen3 MoE with the V2 runner, internal DP routing, static model TP=PP=1
+and `admission=load`. The attention width is chosen per request before its
+first prefill chunk. For a DP4 deployment with four KV heads the deployment
+arguments include:
+
+```bash
+--data-parallel-size 4 --tensor-parallel-size 1 --enable-expert-parallel \
+--async-scheduling --additional-config '{"head_tp":{"enabled":true,"admission":"load","tp_sizes":[2,4]}}'
+```
+
+A completion or chat-completion request can require a particular width with
+`"vllm_xargs":{"head_tp_size":4}`. Omit the argument to let the policy choose
+local execution or a configured width. A required width waits for eligible
+members and pages; an optional proposal can fall back to local execution.
+The default widths are all divisors of the number of KV heads from two up to
+the DP world size. The capacity check uses the narrowest configured width.
+
+The engine chooses the owner and available helpers in a deterministic order
+using the same load and free-page snapshot on all ranks. Head shards follow
+that order, so neither contiguous GPU IDs nor owner rank zero are required.
+For width W each member owns H/W KV heads and reserves
+`ceil(token_budget / (W * block_size))` physical pages. Native requests still
+use whole-head pages. The partition stays fixed until the request finishes or
+is preempted. On deployments larger than two ranks a rank may join one
+packed lease at a time and continue serving ordinary local rows. DP4 can
+run two disjoint TP2 leases or one TP4. DP6 can run TP4 and TP2 together.
+The heuristic uses a width-dependent communication penalty; calibrate it
+before comparing performance across topologies.
+
+The general path exchanges Q/K/V and output packets on the existing DP
+process group in a fixed collective order. Only the chosen members store KV
+and compute the corresponding head slices. All DP ranks participate in each
+packed layer's collectives, including idle workers. The two-rank deployment
+retains its specialized packet kernels. Chunked prefill runs eagerly; uniform
+decode reuses the same packed CUDA Graph across widths and member changes.
+
+Run the distributed output and KV-byte check on four separate CUDA devices:
+
+```bash
+torchrun --standalone --nproc-per-node=4 benchmarks/kernels/head_tp/check_group_decode.py
+```
+
+The same fixture supports six ranks for concurrent TP2 and TP4. The
+`--staged-gloo` diagnostic runs CUDA attention on the available devices with
+host-staged Gloo transfers and eager execution. Use separate devices with
+NCCL for graph or performance measurements.
+
+The four-process CPU diagnostic `benchmarks/kernels/head_tp/check_group_leases.py`
+checks queuing a required TP4 request while two TP2 leases are active, admitting
+it after both pairs release their pages, and returning all pages to the pools.
+
 ## Choose the parallel layout during prefill
 
 The `head_tp.admission` option controls placement:
 
 | Value | Decision |
 | --- | --- |
-| `longest` (default) | Use the existing longest-row rule or the custom policy's `select` method. |
+| `longest` (two-rank default) | Use the existing longest-row rule or the custom policy's `select` method. |
 | `local` | Keep optional requests local. This is the feature-on control for measuring host coordination overhead. |
-| `load` | Score an arriving prompt for head splitting. Two-rank internal serving proposes the helper in the frontend and reserves pages at the engines. |
+| `load` (multi-rank default) | Score an arriving prompt for head splitting. Internal serving proposes collaboration in the frontend and confirms members and page reservations at the engines. |
 
-For the Python internal load balancer with two fixed DP ranks, owner selection
-still follows native routing, including explicit rank headers and session
-affinity. Engine statistics also carry the sum and maximum active context
-length and lease occupancy. The frontend uses the context sums and the
-incoming prompt to estimate the change in the slower rank's work. A positive
-estimate with sufficient projected savings yields a helper hint. Statistics
-are asynchronous and idle capacity can be taken by other clients.
+Internal load admission defaults to `head_tp.routing="joint"`. At each new
+request arrival the frontend evaluates local execution and all feasible head
+widths. The estimated critical load is the largest rank demand after placing
+the request, plus the configured width penalty. At fixed width, it picks the
+lightest feasible ranks; native queue pressure and rotating tie order select
+the owner within that group. An explicit DP rank or existing streaming session
+keeps its owner. Ordinary local work can run on a rank helping a packed lease.
+
+Load reports separate ordinary requests from the owner's packed lease. A
+request of projected context L contributes L/W to each of W members. This is
+a forecast for decode (including the prompt of an admitted prefill). Free
+pages and the declared output budget are used separately for capacity checks.
+Each frontend provisionally charges its new requests until an owner report
+includes the corresponding (client, ticket), or the request finishes. Reports
+are revisioned per owner. Concurrent frontends can see different reports;
+engines revalidate at the existing wave boundary and can choose different
+helpers while retaining the owner and respecting required widths. No new
+collective is added to a steady decode step.
+
+For comparisons set `routing="owner_first"` for the original count-based
+owner and length heuristic, or `"weighted_owner_first"` to keep the count-based
+owner and use the new estimator. With `"shadow"` the frontend logs the
+hypothetical joint placement and dispatches through the original policy.
+`"route_reservations":false` disables the frontend's provisional demand
+charges for ablation. Keep the scheduling, graph and FA settings matched.
 
 The native scheduler passes local prefills through and holds proposed or
 capacity-mandated requests before allocating their first KV slots. The engine
@@ -146,8 +221,10 @@ native DP, `admission=local`, and `admission=load`. For the load-policy run set
 `kv_tokens_per_us=20` and `split_overhead_us=10` to exercise admission at
 this length. Use the native run as the reference for `check_serving.py`.
 These smoke-test coefficients are only for exercising the branch. For latency
-comparisons fix the backend, tile, queue depth, graph sizes and trace across
-runs, including disabling async scheduling in the native baseline.
+comparisons match the backend, tile, scheduling setting, graph sizes and trace
+across native DP and Head-TP. In the dual H100 harness set
+`HEADTP_ASYNC_SCHEDULING=1` for the asynchronous pair or `0` for the
+synchronous pair (the harness default).
 
 
 `head_tp.policy_class` accepts the fully qualified Python class name of a

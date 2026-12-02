@@ -50,6 +50,12 @@ done
 The default slice matches the November 29 benchmark with rows 10775–10789.
 Pass a start row and count after the three required arguments to change it.
 Each invocation writes to a fresh directory under `/workspace/headtp/runs`.
+`HEADTP_ASYNC_SCHEDULING=1` selects native asynchronous scheduling for the
+`dp` and `head` arms. For Head-TP use a vLLM checkout with the asynchronous
+packed lease boundary in the container (set the image build argument
+`VLLM_REF` to that revision). The original pinned revision retains a
+single in-flight batch for Head-TP. Use `HEADTP_ASYNC_SCHEDULING=0` for the
+synchronous controls.
 `dummy perf` warms once and measures three rounds. `full perf` measures one
 round after the server starts. The NanoCP author's hybrid GQA/CP2 route
 hit a KV-slot mismatch for the 465K row in the previous run.

@@ -100,10 +100,11 @@ def _receive(
     G: tl.constexpr,
     D: tl.constexpr,
     TILE: tl.constexpr,
+    PER_HEAD: tl.constexpr,
 ):
     head = tl.program_id(0)
     src = Packet + head * (G + 2) * D
-    active = tl.load(Incoming)
+    active = tl.load(Incoming + head) if PER_HEAD else tl.load(Incoming)
     i = tl.arange(0, TILE)
     q = tl.load(src + i, mask=active & (i < G * D), other=0)
     tl.store(RemoteQueries + head * G * D + i, q, mask=i < G * D)
@@ -114,7 +115,7 @@ def _receive(
         tl.store(Cache + dest + dim, tl.load(src + G * D + dim))
 
 
-def write_kv(k, v, cache, slots, decode):
+def write_kv(k, v, cache, slots, decode, *, has_owner=None):
     _write_kv[(k.size(0), decode.h)](
         k,
         v,
@@ -123,7 +124,7 @@ def write_kv(k, v, cache, slots, decode):
         decode.row,
         decode.owner_pages,
         decode.owner_offset,
-        decode.has_owner,
+        decode.has_owner if has_owner is None else has_owner,
         slots.numel(),
         decode.h,
         decode.d,
@@ -152,16 +153,17 @@ def prepare_queries_and_packet(q, k, v, queries, packet, decode):
     )
 
 
-def receive(packet, remote_queries, cache, decode):
+def receive(packet, remote_queries, cache, decode, *, live_heads=None):
     _receive[(decode.half,)](
         packet,
         remote_queries,
         cache,
         decode.remote_pages,
         decode.offset,
-        decode.incoming,
+        decode.incoming if live_heads is None else live_heads,
         decode.block,
         decode.q_per_k,
         decode.d,
         triton.next_power_of_2(decode.q_per_k * decode.d),
+        live_heads is not None,
     )

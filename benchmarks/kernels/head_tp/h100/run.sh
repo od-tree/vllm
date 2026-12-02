@@ -51,6 +51,11 @@ else
     export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=LBHNC VLLM_SKIP_P2P_CHECK=1
     export VLLM_ALLREDUCE_USE_FLASHINFER=0 VLLM_ALLREDUCE_USE_SYMM_MEM=0 OMP_NUM_THREADS=4
     args=()
+    case ${HEADTP_ASYNC_SCHEDULING:-0} in
+        0) args+=(--no-async-scheduling) ;;
+        1) args+=(--async-scheduling) ;;
+        *) echo 'HEADTP_ASYNC_SCHEDULING must be 0 or 1' >&2; exit 2 ;;
+    esac
     if [[ $mode == head ]]; then
         args+=(--additional-config '{"head_tp":{"enabled":true,"admission":"load","tile":"work","max_splits":64}}')
     fi
@@ -66,7 +71,7 @@ else
     setsid python -m vllm.entrypoints.cli.main serve "$h100_home/model" \
         --host 127.0.0.1 --port 18567 --served-model-name qwen-2507 \
         --tensor-parallel-size 1 --data-parallel-size 2 --enable-expert-parallel \
-        --seed 11 --load-format dummy --no-async-scheduling --no-enable-prefix-caching \
+        --seed 11 --load-format dummy --no-enable-prefix-caching \
         --max-model-len "$MAX_CONTEXT" --max-num-seqs 8 --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.87 --attention-backend FLASH_ATTN \
         --attention-config '{"flash_attn_version":3}' --block-size 256 --moe-backend deep_gemm \
