@@ -2,6 +2,7 @@
 """Replay the same frozen Issue 5% rows through vLLM or NanoCP."""
 
 import argparse
+import cProfile
 import csv
 import gzip
 import hashlib
@@ -11,6 +12,7 @@ import re
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -164,6 +166,53 @@ def launch_nano(args, rows, repetitions):
     from nanodeploy import LLM, SamplingParams
     from nanodeploy.engine.sequence import Sequence
 
+    use_dlslime_rpc = args.nano_rpc == "dlslime"
+    if use_dlslime_rpc:
+        from dlslime import _slime_c
+
+        if not _slime_c.available_nic():
+            raise RuntimeError("DLSlime RPC requires an accessible RDMA interface")
+
+    diagnostics = args.kind == "cpu"
+    nano_config = dict(
+        enforce_eager=False,
+        cuda_graph_mode="full",
+        mode="hybrid" if args.phase == "full" else "decode",
+        dummy_prefill=args.phase == "dummy",
+        dummy_weight=True,
+        perfect_eplb=False,
+        moe_routing_simulation_strategy="model",
+        max_model_len=args.max_context,
+        max_num_batched_tokens=args.max_context,
+        gpu_memory_utilization=0.87,
+        hierarchical_quantum_diagnostics=diagnostics,
+        attention_dp=1,
+        attention_sp=2,
+        attention_tp=1,
+        ffn_dp=1,
+        ffn_ep=2,
+        ffn_tp=1,
+        max_num_seqs=8,
+        max_num_recv_seqs=8,
+        loop_count=args.nano_loop_count,
+        routing_strategy="LeastBatch",
+        scheduler_arch="legacy_global",
+        segment_size=65536,
+        kvcache_block_size=256,
+        sp_backend="hao_basic",
+        use_dlslime_rpc=use_dlslime_rpc,
+        seed=11,
+    )
+    (args.output / "nano-config.json").write_text(
+        json.dumps(
+            dict(
+                nano_config,
+                profiling_step=args.nano_trace_steps if args.kind == "torch" else 0,
+            ),
+            indent=2,
+        )
+        + "\n"
+    )
     ray.init(
         address="local",
         _node_ip_address="127.0.0.1",
@@ -181,43 +230,26 @@ def launch_nano(args, rows, repetitions):
             profiler_ranks=(0, 1),
             profiler_dir=str(args.output / "trace"),
             profiler_start_step=2**30,
-            profiling_step=TRACE_STEPS,
+            profiling_step=args.nano_trace_steps,
         )
     try:
         engine = LLM(
             str(args.model),
-            enforce_eager=False,
-            cuda_graph_mode="full",
-            max_model_len=args.max_context,
-            gpu_memory_utilization=0.87,
             master_address=f"{ray.util.get_node_ip_address()}:18584",
             ray_address="auto",
-            mode="hybrid" if args.phase == "full" else "decode",
-            dummy_prefill=args.phase == "dummy",
-            dummy_weight=True,
-            perfect_eplb=False,
-            moe_routing_simulation_strategy="model",
-            attention_dp=1,
-            attention_sp=2,
-            attention_tp=1,
-            ffn_dp=1,
-            ffn_ep=2,
-            ffn_tp=1,
-            max_num_seqs=8,
-            max_num_recv_seqs=8,
-            max_num_batched_tokens=args.max_context,
-            loop_count=1,
-            routing_strategy="LeastBatch",
-            scheduler_arch="legacy_global",
-            segment_size=65536,
-            kvcache_block_size=256,
-            sp_backend="hao_basic",
-            use_dlslime_rpc=False,
-            seed=11,
+            **nano_config,
             **profile,
         )
         trigger = Path(os.environ["HEADTP_NANO_TRACE_TRIGGER"]) if profile else None
         for rep in repetitions:
+            cpu_profile = (
+                cProfile.Profile(time.thread_time_ns, 1e-9) if rep == "cpu" else None
+            )
+            quantum_log = (
+                (args.output / "cpu-quanta.jsonl").open("w", buffering=1)
+                if cpu_profile is not None
+                else nullcontext(None)
+            )
             sequences = [
                 Sequence(
                     list(row.prompt),
@@ -233,7 +265,10 @@ def launch_nano(args, rows, repetitions):
             pending = 0
             done = set()
             epoch, wall = time.perf_counter(), time.time()
-            with (args.output / f"{rep}.jsonl").open("w", buffering=1) as log:
+            with (
+                (args.output / f"{rep}.jsonl").open("w", buffering=1) as log,
+                quantum_log as quanta,
+            ):
                 while pending < len(rows) or not engine.is_finished():
                     elapsed = time.perf_counter() - epoch
                     while pending < len(rows) and rows[pending].arrival <= elapsed:
@@ -252,12 +287,35 @@ def launch_nano(args, rows, repetitions):
                         continue
                     if (
                         trigger
+                        and rep == "torch"
                         and target.metric is not None
                         and target.metric.first_token_time is not None
                     ):
                         trigger.touch()
                         trigger = None
-                    outputs, *_ = engine.step()
+                    if cpu_profile is None:
+                        outputs, *_ = engine.step()
+                        if diagnostics:
+                            engine.drain_quantum_diagnostics()
+                    else:
+                        active = (
+                            target.seq_id not in done
+                            and target.metric is not None
+                            and target.metric.first_token_time is not None
+                        )
+                        began = time.perf_counter_ns()
+                        cpu_began = time.thread_time_ns()
+                        with cpu_profile:
+                            outputs, *_ = engine.step()
+                        cpu_ms = (time.thread_time_ns() - cpu_began) / 1e6
+                        wall_ms = (time.perf_counter_ns() - began) / 1e6
+                        for sample in engine.drain_quantum_diagnostics():
+                            sample.update(
+                                target_active=active,
+                                driver_step_wall_ms=wall_ms,
+                                driver_thread_cpu_ms=cpu_ms,
+                            )
+                            print(json.dumps(sample), file=quanta)
                     for seq_id, tokens in outputs:
                         record = records[seq_id]
                         metric = refs[seq_id].metric
@@ -277,6 +335,8 @@ def launch_nano(args, rows, repetitions):
                         print(json.dumps(record), file=log)
             if len(done) != len(rows):
                 raise ValueError(f"Incomplete NanoCP replay in {rep}")
+            if cpu_profile is not None:
+                cpu_profile.dump_stats(str(args.output / "driver-cpu.pstats"))
     finally:
         try:
             if engine is not None:
@@ -315,7 +375,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("dp", "head", "nano"))
     parser.add_argument("phase", choices=("dummy", "full"))
-    parser.add_argument("kind", choices=("perf", "torch", "torch-prefill"))
+    parser.add_argument("kind", choices=("perf", "cpu", "torch", "torch-prefill"))
     parser.add_argument("trace", type=Path)
     parser.add_argument("start", type=int)
     parser.add_argument("count", type=int)
@@ -326,6 +386,8 @@ def main():
         parser.error("The row start must be non-negative and count must be positive")
     if args.kind == "torch-prefill" and (args.mode == "nano" or args.phase != "full"):
         parser.error("torch-prefill requires dp or head with full prefill")
+    if args.kind == "cpu" and (args.mode != "nano" or args.phase != "dummy"):
+        parser.error("cpu requires nano with dummy prefill")
     args.max_context = int(os.environ.get("MAX_CONTEXT", "491520"))
     rows = read_rows(args.trace, args.start, args.count, args.max_context)
     if args.kind == "torch" and max(rows, key=lambda row: len(row.prompt)).budget < 64:
@@ -333,6 +395,20 @@ def main():
             "Profiling requires a target request with at least 64 output tokens"
         )
     repetitions = (args.kind,) if args.kind != "perf" else ("warm", "1", "2", "3")
+    if args.mode == "nano":
+        args.nano_loop_count = int(os.environ.get("NANO_LOOP_COUNT", "16"))
+        args.nano_rpc = os.environ.get("NANO_RPC_TRANSPORT", "ray")
+        if args.nano_loop_count < 1 or args.nano_rpc not in ("ray", "dlslime"):
+            parser.error("Invalid NANO_LOOP_COUNT or NANO_RPC_TRANSPORT")
+        target = max(rows, key=lambda row: len(row.prompt))
+        args.nano_trace_steps = max(
+            0,
+            min(64, target.budget - 32) // args.nano_loop_count * args.nano_loop_count,
+        )
+        if args.kind == "torch" and args.nano_trace_steps == 0:
+            parser.error("Target output budget is too short for one profiled quantum")
+        if args.kind in ("cpu", "torch"):
+            repetitions = ("warm", args.kind)
     if args.kind == "perf" and args.phase == "full":
         repetitions = ("1",)
         if args.mode != "nano":
@@ -340,7 +416,7 @@ def main():
             launch_vllm(args, warmup, ("warm-short",))
     launch = launch_nano if args.mode == "nano" else launch_vllm
     launch(args, rows, repetitions)
-    if args.kind != "perf":
+    if args.kind in ("torch", "torch-prefill"):
         verify_traces(args.output / "trace", args.mode)
 
 

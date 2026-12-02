@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
-usage() { printf '%s\n' 'Usage: run.sh {dp,head,nano} {dummy,full} {perf,torch,torch-prefill} [start_row [count]]'; }
+usage() { printf '%s\n' 'Usage: run.sh {dp,head,nano} {dummy,full} {perf,cpu,torch,torch-prefill} [start_row [count]]'; }
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 if [[ $# -lt 3 || $# -gt 5 ]]; then usage >&2; exit 2; fi
 mode=$1 phase=$2 kind=$3
-if [[ ! $mode =~ ^(dp|head|nano)$ || ! $phase =~ ^(dummy|full)$ || ! $kind =~ ^(perf|torch|torch-prefill)$ ]]; then
+if [[ ! $mode =~ ^(dp|head|nano)$ || ! $phase =~ ^(dummy|full)$ || ! $kind =~ ^(perf|cpu|torch|torch-prefill)$ ]]; then
     usage >&2
+    exit 2
+fi
+if [[ $kind == cpu && ( $phase != dummy || $mode != nano ) ]]; then
+    printf '%s\n' 'cpu requires nano with dummy prefill.' >&2
     exit 2
 fi
 if [[ $kind == torch-prefill && ( $phase != full || $mode == nano ) ]]; then

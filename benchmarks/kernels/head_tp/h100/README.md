@@ -54,16 +54,29 @@ Each invocation writes to a fresh directory under `/workspace/headtp/runs`.
 round after the server starts. The NanoCP author's hybrid GQA/CP2 route
 hit a KV-slot mismatch for the 465K row in the previous run.
 
-`torch` runs a separate diagnostic replay. Workers start a bounded 16-step
-CPU/CUDA profile after the target request's first emitted token and a 16-step
-delay. For NanoCP this uses its native worker profiler with a trigger from
-the replay driver. Both engines keep CUDA Graph enabled. The runner checks
+`torch` runs a separate diagnostic replay. Workers start a bounded CPU/CUDA
+profile after the target request's first emitted token and a 16-step delay.
+vLLM captures 16 steps. NanoCP warms once, then captures up to 64 steps
+through its native worker profiler. Both engines keep CUDA Graph enabled. The runner checks
 that there are two worker traces with GPU kernel events. Each diagnostic
 directory includes Chrome trace files, which can be opened in Perfetto,
 and a summary of kernel and graph-launch events. vLLM also records its
 existing CUDA-event replay and gap measurements. If graph events are
 unavailable on a hardware/runtime pair, use the CUDA-event records for
 replay/gap timing and an Nsight run for graph-node attribution.
+
+NanoCP defaults to the author's 16 decode iterations per scheduling quantum.
+Set `NANO_LOOP_COUNT=1` to reproduce the earlier per-token scheduling probe.
+The Qwen GQA implementation requires a 256-token KV block. Local servers
+without RDMA use Ray for control traffic and keep DLSlime `hao_basic` for GPU
+exchanges. Set `NANO_RPC_TRANSPORT=dlslime` on a server with an accessible
+RDMA interface to opt into DLSlime RPC.
+
+`run.sh nano dummy cpu` runs a separate CPU diagnostic pass after warmup.
+`cpu-quanta.jsonl` records driver scheduling, Ray submit and wait, worker
+timings, and token materialization. `driver-cpu.pstats` profiles the driver
+thread's CPU time during `LLM.step()`. `nano-config.json` records the runtime
+settings for each replay.
 
 ## Download breakdown of instance 63068307
 
