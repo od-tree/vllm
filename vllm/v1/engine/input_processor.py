@@ -148,24 +148,60 @@ class InputProcessor:
         """
         watermarking: bool | None = None
         if isinstance(params, SamplingParams):
-            if params.extra_args and "head_tp_size" in params.extra_args:
+            if params.extra_args and (
+                {"head_tp_size", "head_tp_heads"} & params.extra_args.keys()
+            ):
                 from vllm.v1.head_tp import frontend_load_options
-                from vllm.v1.head_tp_admission import supported_tp_sizes
+                from vllm.v1.head_tp_admission import (
+                    configured_head_splits,
+                    supported_tp_sizes,
+                )
 
-                width = params.extra_args["head_tp_size"]
+                width = params.extra_args.get("head_tp_size")
                 config = self.vllm_config
                 options = frontend_load_options(config)
                 if options is None:
-                    raise ValueError(
-                        "head_tp_size requires internal Head-TP load admission"
+                    raise VLLMValidationError(
+                        "request head sharding requires internal "
+                        "Head-TP load admission",
+                        parameter="vllm_xargs",
                     )
                 sizes = supported_tp_sizes(
                     config.parallel_config.data_parallel_size,
                     config.model_config.hf_text_config.num_key_value_heads,
                     options.get("tp_sizes"),
                 )
+                if "head_tp_heads" in params.extra_args:
+                    heads = params.extra_args["head_tp_heads"]
+                    total = config.model_config.hf_text_config.num_key_value_heads
+                    splits = configured_head_splits(options, total, sizes)
+                    if (
+                        not isinstance(heads, (list, tuple))
+                        or not heads
+                        or any(type(n) is not int or n < 1 for n in heads)
+                        or sum(heads) != total
+                        or len(heads) not in sizes
+                        or (len(set(heads)) != 1 and tuple(heads) not in splits)
+                    ):
+                        raise VLLMValidationError(
+                            "head_tp_heads must be an enabled head split",
+                            parameter="head_tp_heads",
+                            value=heads,
+                        )
+                    if "head_tp_size" not in params.extra_args:
+                        width = len(heads)
+                    if width != len(heads):
+                        raise VLLMValidationError(
+                            "head_tp_size and head_tp_heads disagree",
+                            parameter="head_tp_size",
+                            value=width,
+                        )
                 if type(width) is not int or width not in sizes:
-                    raise ValueError(f"head_tp_size must be one of {sizes}")
+                    raise VLLMValidationError(
+                        f"head_tp_size must be one of {sizes}",
+                        parameter="head_tp_size",
+                        value=width,
+                    )
             supported_generation_tasks = [
                 task for task in supported_tasks if task in GENERATION_TASKS
             ]

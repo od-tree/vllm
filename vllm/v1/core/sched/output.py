@@ -329,6 +329,7 @@ class SchedulerOutput:
     head_tp_step: HeadTPStep | None = None
     # Starting KV position and scheduled query count for the packed owner.
     packed_route: tuple[int, int] | None = None
+    packed_batch_routes: dict[int, tuple[int, int]] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

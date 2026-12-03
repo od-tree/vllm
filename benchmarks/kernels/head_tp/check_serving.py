@@ -5,10 +5,11 @@ import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def generate(url, model, rank, prompt):
+def generate(url, model, rank, prompt, extra=None):
     request = Request(
         url + "/v1/completions",
         headers={"Content-Type": "application/json", "X-data-parallel-rank": str(rank)},
@@ -21,6 +22,7 @@ def generate(url, model, rank, prompt):
                 ignore_eos=True,
                 logprobs=1,
                 return_tokens_as_token_ids=True,
+                **(extra or {}),
             )
         ).encode(),
     )
@@ -44,21 +46,40 @@ def main():
         action="store_true",
         help="check both ranks after a streaming disconnect (requires --reference)",
     )
+    parser.add_argument(
+        "--head-counts",
+        type=int,
+        nargs=2,
+        metavar=("OWNER", "HELPER"),
+        help="force a TP2 layout and check invalid-width handling",
+    )
     args = parser.parse_args()
+    extra = (
+        {"vllm_xargs": {"head_tp_heads": args.head_counts}} if args.head_counts else {}
+    )
+
     if args.check_contention and not args.reference:
         parser.error("--check-contention requires a matching native --reference")
 
     # The first request crosses a 256-token page boundary during decode.
     prompts = [[1000 + (i % 7) for i in range(args.prompt_length)], [2000, 2001] * 13]
+    if args.head_counts:
+        invalid = {"vllm_xargs": {"head_tp_heads": args.head_counts, "head_tp_size": 1}}
+        try:
+            generate(args.url, args.model, 0, prompts[0], invalid)
+        except HTTPError as error:
+            assert error.code == 400 and "disagree" in error.read().decode()
+        else:
+            raise AssertionError("conflicting width and head counts were accepted")
     with ThreadPoolExecutor(2) as pool:
         futures = [
-            pool.submit(generate, args.url, args.model, i, p)
+            pool.submit(generate, args.url, args.model, i, p, extra)
             for i, p in enumerate(prompts)
         ]
         records = [f.result() for f in futures]
     # Exercise an entirely idle partner in each direction.
     for rank in (1, 0):
-        records.append(generate(args.url, args.model, rank, prompts[rank]))
+        records.append(generate(args.url, args.model, rank, prompts[rank], extra))
     args.save.write_text(json.dumps(records, indent=2))
     if args.reference:
         baseline = json.loads(args.reference.read_text())
@@ -89,6 +110,7 @@ def main():
                         ignore_eos=True,
                         temperature=0,
                         max_tokens=650,
+                        **extra,
                     )
                 ).encode(),
                 headers={
@@ -100,7 +122,7 @@ def main():
                 assert any(line.startswith(b"data:") for line in stream)
             with ThreadPoolExecutor(2) as pool:
                 futures = [
-                    pool.submit(generate, args.url, args.model, rank, prompts[0])
+                    pool.submit(generate, args.url, args.model, rank, prompts[0], extra)
                     for rank in (0, 1)
                 ]
                 for future in futures:

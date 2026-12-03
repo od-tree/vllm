@@ -84,10 +84,11 @@ class BatchExecutionDescriptor:
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
     packed_heads: bool = False
+    asymmetric_heads: bool = False
 
-    def for_packed_decode(self) -> "BatchExecutionDescriptor":
+    def for_packed_decode(self, *, asymmetric=False) -> "BatchExecutionDescriptor":
         assert self.cg_mode == CUDAGraphMode.FULL and self.uniform_token_count == 1
-        return replace(self, packed_heads=True)
+        return replace(self, packed_heads=True, asymmetric_heads=asymmetric)
 
 
 def make_cudagraph_stats(
@@ -634,6 +635,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 variants.append(desc)
                 if desc.uniform_token_count == 1:
                     variants.append(desc.for_packed_decode())
+                    if decode.asymmetric_backend is not None:
+                        variants.append(desc.for_packed_decode(asymmetric=True))
             self._capture_descs[CUDAGraphMode.FULL] = variants
 
     def capture(
@@ -760,6 +763,7 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             decode = getattr(self, "head_tp_decode", None)
             if decode is not None:
+                decode = decode.backend_for(desc.asymmetric_heads)
                 decode.enabled = desc.packed_heads
                 decode.mixed = False
                 decode.write_mask = decode.local_mask
@@ -1101,6 +1105,7 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     weights, so the real ``initialize_kv_cache`` starts from a clean slate."""
     torch.accelerator.synchronize()
     if getattr(runner, "head_tp_decode", None) is not None:
+        runner.head_tp_decode.backend_for(False)
         for layer in runner.compilation_config.static_forward_context.values():
             impl = getattr(layer, "impl", None)
             if getattr(impl, "head_tp_decode", None) is runner.head_tp_decode:

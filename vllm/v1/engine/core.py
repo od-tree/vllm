@@ -2643,10 +2643,13 @@ class DPEngineCoreProc(EngineCoreProc):
             load = (
                 sum(lengths),
                 max(lengths, default=0),
-                any(self.dp_rank in lease.members for lease in self.packed_kv.leases),
+                sum(self.dp_rank in lease.members for lease in self.packed_kv.leases) >= self.packed_kv.slot_limit,
             )
             self.next_head_tp_report = now + 0.1
-            if self.packed_kv.cost_model.routing != "owner_first":
+            if (
+                self.packed_kv.cost_model.routing != "owner_first"
+                or self.packed_kv.head_splits
+            ):
                 route_work = self.packed_kv.route_work()
             if (
                 counts == self.last_counts

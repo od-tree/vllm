@@ -1474,12 +1474,43 @@ class Worker(WorkerBase):
         )
 
     def change_head_tp_layout(
-        self, action, owner, req_id, packed, dense, position, members=()
+        self,
+        action,
+        owner,
+        req_id,
+        packed,
+        dense,
+        position,
+        members=(),
+        head_counts=(),
+        slot=None,
     ):
         runner = self.model_runner
-        runner.head_tp_decode.change_layout(
-            action, owner, req_id, packed, dense, position, members
+        backend = (
+            runner.head_tp_decode
+            if slot is not None
+            else runner.head_tp_decode.backend_for(bool(head_counts))
         )
+        if slot is not None:
+            backend.change_layout(
+                action,
+                owner,
+                req_id,
+                packed,
+                dense,
+                position,
+                members,
+                head_counts,
+                slot,
+            )
+        elif head_counts:
+            backend.change_layout(
+                action, owner, req_id, packed, dense, position, members, head_counts
+            )
+        else:
+            backend.change_layout(
+                action, owner, req_id, packed, dense, position, members
+            )
         if owner == runner.dp_rank and action in ("pack", "unpack"):
             index = runner.req_states.req_id_to_index.get(req_id)
             if index is not None:

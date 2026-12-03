@@ -1901,7 +1901,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         decode = getattr(self, "head_tp_decode", None)
         packed_route = None
-        if decode is not None:
+        packed_batch_routes = ()
+        if decode is not None and decode.slot_limit > 1:
+            scheduled = (
+                {} if dummy_run else (scheduler_output.packed_batch_routes or {})
+            )
+            packed_batch_routes = tuple(
+                scheduled.get(i, (-1, 0)) for i in range(decode.slot_limit)
+            )
+        elif decode is not None:
             packed_route = (-1, 0)
             if not dummy_run and scheduler_output.packed_route is not None:
                 packed_route = scheduler_output.packed_route
@@ -1924,7 +1932,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
             packed_route=packed_route,
+            packed_batch_routes=packed_batch_routes,
         )
+
+        if decode is not None and decode.asymmetric_backend is not None:
+            asymmetric = decode.needs_asymmetric_graph(
+                dp_sync_state.packed_routes if dp_sync_state else ()
+            )
+            decode = decode.backend_for(asymmetric)
+            if asymmetric and batch_desc.packed_heads:
+                batch_desc = batch_desc.for_packed_decode(asymmetric=True)
 
         profile.finish("dispatch", self.dp_rank, stamp)
         if batch_desc.num_tokens == 0:

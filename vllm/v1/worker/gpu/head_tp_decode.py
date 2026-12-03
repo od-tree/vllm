@@ -5,6 +5,7 @@ Cooperating ranks each store only their local KV heads in regular pool pages.
 Virtual FA rows address one head each, including ordinary local requests.
 """
 
+import weakref
 from numbers import Integral
 
 import torch
@@ -22,6 +23,23 @@ logger = init_logger(__name__)
 
 class HeadTPDecode:
     fixed_pair = True
+    slot_limit = 1
+    asymmetric_backend = None
+    _using_asymmetric = False
+
+    def backend_for(self, asymmetric):
+        if self.asymmetric_backend is None:
+            return self
+        backend = self.asymmetric_backend if asymmetric else self
+        if self._using_asymmetric != asymmetric:
+            for ref in self._bindings:
+                if (target := ref()) is not None:
+                    target.head_tp_decode = backend
+            self._using_asymmetric = asymmetric
+        return backend
+
+    def needs_asymmetric_graph(self, routes):
+        return self.asymmetric_backend.request_id is not None
 
     @classmethod
     def from_runner(cls, runner, options):
@@ -58,11 +76,18 @@ class HeadTPDecode:
         policy = options.get("policy_class")
         policy = (resolve_obj_by_qualname(policy) if policy else DecodePolicy)(options)
         dp = get_dp_group()
-        if runner.dp_size > 2:
-            from vllm.v1.worker.gpu.head_tp_group import GroupHeadTPDecode
+        from vllm.v1.head_tp_admission import (
+            configured_head_splits,
+            packed_request_limit,
+            supported_tp_sizes,
+        )
+        from vllm.v1.worker.gpu.head_tp_group import GroupHeadTPDecode
 
-            cls = GroupHeadTPDecode
-        decode = cls(
+        kv_heads = text.num_key_value_heads
+        widths = supported_tp_sizes(runner.dp_size, kv_heads, options.get("tp_sizes"))
+        layouts = configured_head_splits(options, kv_heads, widths)
+        slots = max([kv_heads // 2, *(max(layout) for layout in layouts)])
+        args = (
             [layer.kv_cache for layer in layers],
             text.num_attention_heads,
             runner.max_model_len,
@@ -78,6 +103,35 @@ class HeadTPDecode:
             dp.device_group,
             dp.cpu_group,
         )
+        limit = packed_request_limit(options)
+        if limit > 1:
+            from vllm.v1.worker.gpu.head_tp_batch import (
+                UniformBatchDecode,
+                VariableBatchDecode,
+            )
+
+            decode = UniformBatchDecode(
+                *args, per_request_heads=kv_heads // 2, slot_limit=limit
+            )
+            if layouts:
+                decode.asymmetric_backend = VariableBatchDecode(
+                    *args, per_request_heads=slots, slot_limit=limit
+                )
+                decode.asymmetric_backend.shards = decode.shards
+        elif runner.dp_size > 2:
+            decode = GroupHeadTPDecode(*args, shard_slots=slots)
+        else:
+            decode = cls(*args)
+            if layouts:
+                decode.asymmetric_backend = GroupHeadTPDecode(*args, shard_slots=slots)
+        if decode.asymmetric_backend is not None:
+            decode._bindings = tuple(
+                weakref.ref(target)
+                for target in (
+                    group.get_metadata_builder(0),
+                    *(layer.impl for layer in layers),
+                )
+            )
         if decode.block != runner.block_tables.block_sizes[0]:
             raise ValueError(
                 "head_tp requires matching allocator and kernel block sizes"
@@ -99,11 +153,14 @@ class HeadTPDecode:
         rank,
         device_group,
         cpu_group,
+        *,
+        shard_slots=None,
     ):
         self.caches = caches
         self.h, self.block, width = caches[0].shape[1:]
         self.d = width // 2
         self.half = self.h // 2
+        self.shard_slots = self.half if shard_slots is None else shard_slots
         self.q_per_k = q_heads // self.h
         if (
             self.h < 2
@@ -146,7 +203,7 @@ class HeadTPDecode:
         self.cpu_group = cpu_group
         self._mapping_key = None
         self.columns = cdiv(self.max_len, self.block)
-        rows = max_rows * self.h + self.half
+        rows = max_rows * self.h + self.shard_slots
         # One worker stream consumes these buffers sequentially across layers.
         self.query_workspace = caches[0].new_empty(rows, self.q_per_k, self.d)
         self.send_packet = caches[0].new_empty(self.half, self.q_per_k + 2, self.d)
@@ -170,7 +227,7 @@ class HeadTPDecode:
         self.return_row = self.row.clone()
         self.local_mask = torch.zeros(max_rows, dtype=torch.bool, device=self.device)
         self.remote_pages = torch.arange(
-            self.half, dtype=torch.long, device=self.device
+            self.shard_slots, dtype=torch.long, device=self.device
         )
         self.offset = torch.zeros(1, dtype=torch.long, device=self.device)
         self.owner_pages = self.remote_pages.clone()
@@ -406,7 +463,7 @@ class HeadTPDecode:
             return
         from vllm.vllm_flash_attn.flash_attn_interface import get_scheduler_metadata
 
-        n = batch_size * self.h + self.half
+        n = batch_size * self.h + self.shard_slots
         meta = get_scheduler_metadata(
             batch_size=n,
             max_seqlen_q=1,
@@ -506,6 +563,11 @@ class HeadTPDecode:
         recv = self._exchange(returns)
         if n:
             dest[start : start + n, self.half :] = recv[:n]
+        return output
+
+    def _gather(self, packet):
+        output = packet.new_empty((self.world * packet.shape[0], *packet.shape[1:]))
+        dist.all_gather_into_tensor(output, packet.contiguous(), group=self.group)
         return output
 
     def _exchange(self, data):

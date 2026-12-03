@@ -201,3 +201,193 @@ def test_joint_pages_and_local_execution_while_helping():
     assert not policy.joint_group(
         [0, 50], 10, (2,), free_pages=[2, 2], required=True, **kwargs
     )
+
+
+def test_unequal_head_cost_and_capacity():
+    from vllm.v1.head_tp_admission import shard_pages
+
+    policy = LoadAdmission({"split_overhead_us": 0}, 1024)
+    params = dict(
+        layouts=((1, 3), (3, 1)),
+        forced=(),
+        pinned=0,
+        owner_order=[0, 1],
+        available=[True, True],
+        capacity=[-1, -1],
+        token_budget=1025,
+        free_pages=[2, 4],
+        block_size=256,
+    )
+    assert shard_pages(1025, 256, (1, 3)) == (2, 4)
+    assert policy.head_placement([100000, 0], 200000, (1, 2), **params) == (
+        (0, 1),
+        (1, 3),
+    )
+    calibrated = LoadAdmission(
+        {"split_overhead_us": 0, "kv_tokens_per_us": 1, "asymmetric_extra_us": 51000},
+        1024,
+    )
+    enough_pages = dict(params, free_pages=[4, 4])
+    assert calibrated.head_placement([100000, 0], 200000, (2,), **enough_pages) == (
+        (0, 1),
+        (),
+    )
+    params.update(forced=(3, 1))
+    assert policy.head_placement([0, 0], 100, (2,), required=True, **params) == ((), ())
+    params.update(free_pages=[4, 2])
+    assert policy.head_placement([0, 0], 100, (2,), required=True, **params) == (
+        (0, 1),
+        (3, 1),
+    )
+    params.update(free_pages=[4, 4], forced=())
+    assert policy.head_placement([0, 0], 100, (2,), **params) == ((0, 1), ())
+
+
+def test_unequal_ledger_transfers_demand_and_pages():
+    from vllm.v1.head_tp_admission import JointRouter, RankWork
+
+    router = JointRouter(2, client=1)
+    for r in (0, 1):
+        router.observe(r, 1, RankWork(0, 0, (), 10, 10))
+    t = router.reserve("x", (1, 0), 1000, (2, 4), (1, 3))
+    assert router.view() == ([750, 250], [False, False], [6, 8])
+    router.observe(0, 2, RankWork(0, 0, (), 6, 10))
+    router.observe(1, 2, RankWork(0, 1000, (1, 0), 8, 10, ((1, t),), (1, 3)))
+    assert router.view() == ([750, 250], [False, False], [6, 8])
+    assert not router.pending
+
+
+def test_head_split_validation():
+    from vllm.v1.head_tp_admission import configured_head_splits
+
+    assert configured_head_splits({"head_splits": [[1, 3], [3, 1]]}, 4, (2, 4)) == (
+        (1, 3),
+        (3, 1),
+    )
+    for pair in ([0, 4], [1, 2], [True, 3], [1, 2, 1]):
+        with pytest.raises(ValueError):
+            configured_head_splits({"head_splits": [pair]}, 4, (2, 4))
+
+
+def test_shard_block_table_preserves_heads_at_fragmented_page_boundaries():
+    import torch
+
+    from vllm.v1.worker.gpu.head_tp_group import shard_block_table
+
+    ids = torch.tensor([8, 3, 11, 2, 7], dtype=torch.int32)
+    h = torch.arange(4, dtype=torch.int32)
+    for heads in (1, 2, 3):
+        for physical in (ids[:1], ids[:2], ids):
+            table = shard_block_table(physical, h, heads)
+            used = table.flatten()
+            assert table.shape == (len(physical) * 4 // heads, heads)
+            assert used.unique().numel() == used.numel()
+            assert torch.isin(used // 4, physical).all()
+            if heads == 2:
+                expected = (
+                    physical[:, None, None] * 4 + h[:2][None, :, None] + 2 * h[:2]
+                ).reshape(-1, 2)
+                assert torch.equal(table, expected)
+    assert shard_block_table(ids[:3], h, 3).tolist() == [
+        [32, 12, 44],
+        [33, 13, 45],
+        [34, 14, 46],
+        [35, 15, 47],
+    ]
+
+
+def test_unequal_group_selection_matches_feasible_head_assignments():
+    from itertools import permutations
+    from random import Random
+
+    from vllm.v1.head_tp_admission import shard_pages
+
+    rng = Random(1203)
+    policy = LoadAdmission({"kv_tokens_per_us": 1, "split_overhead_us": 20}, 1024)
+    for _ in range(200):
+        world, length, budget, block = 4, 1000, 1480, 256
+        loads = [rng.randrange(2000) for _ in range(world)]
+        free = [rng.randrange(8) for _ in range(world)]
+        available = [rng.randrange(3) != 0 for _ in range(world)]
+        pinned = rng.choice([None, 0, 2])
+        layout = policy.head_placement(
+            loads,
+            length,
+            (1, 2, 4),
+            layouts=((1, 3), (3, 1)),
+            forced=(),
+            pinned=pinned,
+            owner_order=range(world),
+            available=available,
+            free_pages=free,
+            capacity=[-1] * world,
+            token_budget=budget,
+            block_size=block,
+        )
+
+        def score(group, counts, loads, length):
+            predicted = loads.copy()
+            for rank, heads in zip(group, counts):
+                predicted[rank] += length * heads / 4
+            return max(predicted) + 20 * (len(group) - 1)
+
+        feasible = []
+        for counts in ((4,), (2, 2), (1, 3), (3, 1), (1, 1, 1, 1)):
+            for group in permutations(range(world), len(counts)):
+                if pinned is not None and group[0] != pinned:
+                    continue
+                if len(group) > 1 and not all(available[r] for r in group):
+                    continue
+                if all(
+                    free[r] >= p
+                    for r, p in zip(group, shard_pages(budget, block, counts))
+                ):
+                    feasible.append(score(group, counts, loads, length))
+        group, counts = layout
+        if feasible:
+            assert score(
+                group, counts or (4 // len(group),) * len(group), loads, length
+            ) == min(feasible)
+        else:
+            assert not group
+
+
+def test_multiple_leases_report_actual_shards_and_remaining_slots():
+    from vllm.v1.head_tp_admission import JointRouter, RankWork
+
+    router = JointRouter(4, client=0, max_packed_requests=2)
+    report = RankWork(0, 100, (0, 1), 10, 20, (), (1, 3), ((200, (0, 2), (2, 2)),))
+    router.observe(0, 1, report)
+    loads, available, _ = router.view()
+    assert loads == [125, 75, 100, 0]
+    assert available == [False, True, True, True]
+    router.reserve("incoming", (1, 2), 40, 1)
+    assert router.view()[1] == [False, False, False, True]
+    router.release("incoming")
+    assert router.view()[1] == available
+
+
+def test_fixed_stride_and_prefix_sum_packed_rows():
+    from vllm.v1.worker.gpu.head_tp_batch import (
+        RequestShard,
+        uniform_row_offsets,
+        variable_row_offsets,
+    )
+
+    shards = [
+        (1, RequestShard("A", (0, 1), (1, 3), None)),
+        (3, RequestShard("B", (0, 1), (3, 1), None)),
+    ]
+    assert variable_row_offsets(shards, 2) == {
+        (1, 0): 0,
+        (1, 1): 0,
+        (3, 0): 1,
+        (3, 1): 3,
+    }
+    even = [
+        (1, RequestShard("A", (0, 1, 2, 3), (1, 1, 1, 1), None)),
+        (3, RequestShard("B", (2, 0), (2, 2), None)),
+    ]
+    assert uniform_row_offsets(even, 4, 2)[3, 2] == 2
+    assert uniform_row_offsets(even, 4, 2)[3, 0] == 2
+    assert variable_row_offsets(even, 4)[3, 0] == 1

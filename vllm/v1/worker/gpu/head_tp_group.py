@@ -1,11 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request-scoped GQA shards on a shared DP collective schedule."""
 
+from math import gcd
+
 import torch
 import torch.distributed as dist
 
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.head_tp_decode import HeadTPDecode
+
+
+def shard_block_table(physical, head_ids, heads):
+    """Map (logical block, local head) to single-head slots in whole pages."""
+    total = head_ids.numel()
+    slots = (physical[:, None] * total + head_ids).flatten()
+    blocks = slots.numel() // heads
+    # A full tile fits exactly into whole physical pages. Keep consecutive
+    # token blocks of each head adjacent, including on the smaller final tile.
+    span = total // gcd(heads, total)
+    full, tail = divmod(blocks, span)
+    end = full * heads * span
+    table = slots[:end].reshape(full, heads, span).transpose(1, 2).reshape(-1, heads)
+    if tail:
+        last = slots[end : end + tail * heads].view(heads, tail).T
+        table = torch.cat((table, last))
+    return table
 
 
 class GroupHeadTPDecode(HeadTPDecode):
@@ -17,14 +36,21 @@ class GroupHeadTPDecode(HeadTPDecode):
         super().__init__(*args, **kwargs)
         self.world = dist.get_world_size(self.group)
         self.members = ()
+        self.head_counts = ()
         self.request_id = None
         self.shard_table = None
-        self.source_heads = torch.zeros(self.half, dtype=torch.long, device=self.device)
+        self.source_heads = torch.zeros(
+            self.shard_slots, dtype=torch.long, device=self.device
+        )
         self.output_heads = torch.zeros(self.h, dtype=torch.long, device=self.device)
-        self.live_heads = torch.zeros(self.half, dtype=torch.bool, device=self.device)
+        self.live_heads = torch.zeros(
+            self.shard_slots, dtype=torch.bool, device=self.device
+        )
         self.no_owner = torch.zeros_like(self.has_owner)
 
-    def change_layout(self, action, owner, req_id, packed, dense, position, members=()):
+    def change_layout(
+        self, action, owner, req_id, packed, dense, position, members=(), head_counts=()
+    ):
         if position or dense or action not in ("pack", "drop"):
             raise ValueError(
                 "multi-rank packed leases must be established before prefill"
@@ -32,25 +58,33 @@ class GroupHeadTPDecode(HeadTPDecode):
         if action == "drop":
             if self.request_id != req_id or self.members != tuple(members):
                 raise RuntimeError("cannot retire a different Head-TP lease")
-            self.members, self.request_id, self.shard_table = (), None, None
+            self.members, self.head_counts, self.request_id, self.shard_table = (
+                (),
+                (),
+                None,
+                None,
+            )
         else:
             if self.members or owner != members[0] or self.rank not in members:
                 raise RuntimeError("conflicting Head-TP group membership")
-            self.members, self.request_id = tuple(members), req_id
             width = len(members)
-            local_heads = self.h // width
+            counts = tuple(head_counts) or (self.h // width,) * width
+            if (
+                len(counts) != width
+                or sum(counts) != self.h
+                or min(counts) < 1
+                or max(counts) > self.shard_slots
+            ):
+                raise ValueError("invalid head counts for captured shard capacity")
+            self.members, self.head_counts, self.request_id = (
+                tuple(members),
+                counts,
+                req_id,
+            )
+            heads = counts[self.members.index(self.rank)]
             physical = torch.tensor(packed, device=self.device, dtype=torch.int32)
-            self.shard_table = (
-                physical[:, None, None] * self.h
-                + self.head_ids[None, :width, None]
-                + width * self.head_ids[None, None, :local_heads]
-            ).reshape(-1, local_heads)
+            self.shard_table = shard_block_table(physical, self.head_ids, heads)
         self._mapping_key = None
-
-    def _gather(self, packet):
-        output = packet.new_empty((self.world * packet.shape[0], *packet.shape[1:]))
-        dist.all_gather_into_tensor(output, packet.contiguous(), group=self.group)
-        return output
 
     def stage(
         self, rows, seq_lens, b, table, *, counts, mixed, routes, table_revision=None
@@ -72,8 +106,9 @@ class GroupHeadTPDecode(HeadTPDecode):
             raise RuntimeError(
                 "packed token count or position disagrees with scheduler"
             )
-        heads = self.h // len(self.members) if self.members else 0
-        begin = self.members.index(self.rank) * heads if self.members else 0
+        ordinal = self.members.index(self.rank) if self.members else 0
+        heads = self.head_counts[ordinal] if self.members else 0
+        begin = sum(self.head_counts[:ordinal])
         self.mixed = mixed
         if mixed:
             self._mapping_key = None
@@ -106,7 +141,7 @@ class GroupHeadTPDecode(HeadTPDecode):
             self.members,
         )
         if table_revision is None or self._mapping_key != key:
-            self.table[: dense_rows + self.half].zero_()
+            self.table[: dense_rows + self.shard_slots].zero_()
             self.local_mask.zero_()
             self.row.fill_(idx if idx is not None else 0)
             if rows:
@@ -119,7 +154,9 @@ class GroupHeadTPDecode(HeadTPDecode):
             if idx is not None:
                 self.local_mask[idx] = True
                 gather_ids = [
-                    r * self.half + j for r in self.members for j in range(heads)
+                    r * self.shard_slots + j
+                    for r, count in zip(self.members, self.head_counts, strict=True)
+                    for j in range(count)
                 ]
                 async_tensor_h2d(gather_ids, out=self.output_heads)
             self.live_heads.zero_()
@@ -140,7 +177,7 @@ class GroupHeadTPDecode(HeadTPDecode):
             used[: len(rows)].copy_(seq_lens[: len(rows), None])
         if idx is not None:
             used[idx].zero_()
-        self.used[dense_rows : dense_rows + self.half].zero_()
+        self.used[dense_rows : dense_rows + self.shard_slots].zero_()
         if n:
             self.offset.fill_(pos % self.block)
             self.used[dense_rows : dense_rows + heads].fill_(pos + 1)
@@ -165,7 +202,7 @@ class GroupHeadTPDecode(HeadTPDecode):
                 if live
                 else []
             )
-            splits = [1] * (dense_rows + self.half)
+            splits = [1] * (dense_rows + self.shard_slots)
             for i, count in zip(live, plan, strict=True):
                 if not 1 <= count <= self.limit:
                     raise ValueError("invalid Head-TP split count")
@@ -197,7 +234,7 @@ class GroupHeadTPDecode(HeadTPDecode):
             dim=2,
         ).squeeze(0)
         remote = self._gather(packet).index_select(0, self.source_heads)
-        queries = self.query_workspace[: b * h + self.half]
+        queries = self.query_workspace[: b * h + self.shard_slots]
         queries[: b * h].copy_(grouped.reshape(b * h, g, d))
         receive(remote, queries[b * h :], cache, self, live_heads=self.live_heads)
         key, value = cache.view(-1, self.block, 1, 2 * d).split(d, dim=-1)
@@ -208,8 +245,10 @@ class GroupHeadTPDecode(HeadTPDecode):
         )
         storage = output if direct else q.new_empty((b + 1, h * g, d))
         out = storage.view(-1, g, d)
-        self.paged_decode(queries, key, value, scale, out=out[: b * h + self.half])
-        returned = self._gather(out[b * h : b * h + self.half]).index_select(
+        self.paged_decode(
+            queries, key, value, scale, out=out[: b * h + self.shard_slots]
+        )
+        returned = self._gather(out[b * h : b * h + self.shard_slots]).index_select(
             0, self.output_heads
         )
         storage.index_copy_(0, self.return_row, returned.view(1, h * g, d))
@@ -229,7 +268,7 @@ class GroupHeadTPDecode(HeadTPDecode):
             packet[:n, :, g] = k[sl]
             packet[:n, :, g + 1] = v[sl]
         packets = self._gather(packet).view(self.world, width, h, g + 2, d)
-        partial = q.new_zeros(width, self.half, g, d)
+        partial = q.new_zeros(width, self.shard_slots, g, d)
         if n:
             shard = packets[self.members[0], :n, begin : begin + heads]
             partial[:n, :heads] = self.attend_chunk(
@@ -251,11 +290,13 @@ class GroupHeadTPDecode(HeadTPDecode):
                     cache, scale, grouped[sl], addr, row.position
                 )
             start += count
-        gathered = self._gather(partial).view(self.world, width, self.half, g, d)
+        gathered = self._gather(partial).view(self.world, width, self.shard_slots, g, d)
         if idx is not None:
             start = sum(counts[:idx])
-            for ordinal, rank in enumerate(self.members):
-                dest[start : start + n, ordinal * heads : (ordinal + 1) * heads] = (
-                    gathered[rank, :n, :heads]
-                )
+            first = 0
+            for rank, count in zip(self.members, self.head_counts, strict=True):
+                dest[start : start + n, first : first + count] = gathered[
+                    rank, :n, :count
+                ]
+                first += count
         return output

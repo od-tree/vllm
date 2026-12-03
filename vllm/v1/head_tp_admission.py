@@ -7,6 +7,13 @@ from math import isfinite
 from typing import NamedTuple
 
 
+def packed_request_limit(options):
+    limit = options.get("max_packed_requests", 1)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("head_tp.max_packed_requests must be a positive integer")
+    return limit
+
+
 def supported_tp_sizes(
     world_size: int, kv_heads: int, configured=None
 ) -> tuple[int, ...]:
@@ -25,6 +32,38 @@ def supported_tp_sizes(
     ):
         raise ValueError(f"head_tp.tp_sizes must contain widths from {valid}")
     return tuple(sorted(set(configured)))
+
+
+def configured_head_splits(options, kv_heads, widths):
+    """Opt-in unequal TP2 layouts, with counts in owner/helper order."""
+    layouts = options.get("head_splits", [])
+    if not isinstance(layouts, (list, tuple)):
+        raise ValueError("head_tp.head_splits must be a list of head-count pairs")
+    result = []
+    for counts in layouts:
+        if (
+            not isinstance(counts, (list, tuple))
+            or len(counts) != 2
+            or 2 not in widths
+            or any(type(n) is not int or n < 1 for n in counts)
+            or sum(counts) != kv_heads
+        ):
+            raise ValueError(
+                "TP2 head counts must be positive and sum to the model KV head count"
+            )
+        if counts[0] != counts[1] and tuple(counts) not in result:
+            result.append(tuple(counts))
+    auto = options.get("auto_head_split", False)
+    if type(auto) is not bool or (auto and not result):
+        raise ValueError("auto_head_split requires configured unequal head_splits")
+    return tuple(result)
+
+
+def shard_pages(tokens, block, counts):
+    """One physical page holds H independent single-head token blocks."""
+    logical = (tokens + block - 1) // block
+    total = sum(counts)
+    return tuple((logical * n + total - 1) // total for n in counts)
 
 
 @dataclass(frozen=True)
@@ -53,6 +92,7 @@ class LoadAdmission:
             raise ValueError("head_tp.route_reservations must be a boolean")
         self.tokens_per_us = float(options.get("kv_tokens_per_us", 1400))
         self.overhead = float(options.get("split_overhead_us", 32))
+        self.asymmetric_extra_us = float(options.get("asymmetric_extra_us", 0))
         bandwidth = float(options.get("migration_gbps", 8))
         self.return_fraction = float(options.get("return_fraction", 0.0))
         self.horizon = int(options.get("horizon", 64))
@@ -64,6 +104,8 @@ class LoadAdmission:
             and bandwidth > 0
             and isfinite(self.overhead)
             and self.overhead >= 0
+            and isfinite(self.asymmetric_extra_us)
+            and self.asymmetric_extra_us >= 0
             and 0 <= self.return_fraction <= 1
             and self.horizon >= 1
             and self.threshold >= 0
@@ -172,6 +214,91 @@ class LoadAdmission:
                 best = (owner, *(r for r in group if r != owner))
         return best
 
+    def head_placement(
+        self,
+        loads,
+        length,
+        sizes,
+        *,
+        layouts,
+        forced,
+        pinned,
+        owner_order,
+        available,
+        free_pages,
+        capacity,
+        token_budget,
+        block_size,
+        required=False,
+        preferred=(),
+    ):
+        """Retain the uniform winner on ties. Unequal candidates keep owner order."""
+        members = ()
+        if not forced or len(set(forced)) == 1:
+            members = self.joint_group(
+                loads,
+                length,
+                sizes,
+                pinned=pinned,
+                owner_order=owner_order,
+                available=available,
+                free_pages=free_pages,
+                capacity=capacity,
+                token_budget=token_budget,
+                block_size=block_size,
+                required=required,
+                preferred=preferred,
+            )
+        best = (members, ())
+        if (
+            (not layouts and not forced)
+            or 2 not in sizes
+            or (not required and length < self.threshold)
+        ):
+            return best
+        cost = float("inf")
+        if members:
+            cost = (
+                max(
+                    b + (length / len(members) if r in members else 0)
+                    for r, b in enumerate(loads)
+                )
+                + (len(members) - 1) * self.tokens_per_us * self.overhead
+            )
+        for counts in (forced,) if forced else layouts:
+            if len(set(counts)) == 1:
+                continue
+            pages = shard_pages(token_budget, block_size, counts)
+            weights = [length * n / sum(counts) for n in counts]
+            for owner in [pinned] if pinned is not None else owner_order:
+                if (
+                    not available[owner]
+                    or free_pages[owner] < pages[0]
+                    or 0 <= capacity[owner] < pages[0]
+                ):
+                    continue
+                helpers = [
+                    r
+                    for r in owner_order
+                    if r != owner
+                    and available[r]
+                    and free_pages[r] >= pages[1]
+                    and not 0 <= capacity[r] < pages[1]
+                ]
+                if not helpers:
+                    continue
+                helper = min(helpers, key=lambda r: (loads[r], r not in preferred))
+                peak = max(
+                    b + (weights[0] if r == owner else weights[1] if r == helper else 0)
+                    for r, b in enumerate(loads)
+                )
+                candidate = peak + self.tokens_per_us * (
+                    self.overhead + self.asymmetric_extra_us
+                )
+                if candidate < cost:
+                    cost, best = candidate, ((owner, helper), tuple(counts))
+        return best
+
     def suggest(self, contexts, owner, length, remaining):
         # Only aggregate background work is needed for an arriving prompt.
         batches = [[AdmissionRow("", total, 0, 0, False)] for total in contexts]
@@ -226,20 +353,35 @@ class RankWork(NamedTuple):
     capacity: int
     tickets: tuple[tuple[int, int], ...] = ()
 
+    head_counts: tuple[int, ...] = ()
+
+    other_shards: tuple[tuple[int, tuple[int, ...], tuple[int, ...]], ...] = ()
+
+    def shards(self):
+        if self.members:
+            yield self.packed, self.members, self.head_counts
+        yield from self.other_shards
+
     def distribute(self, loads: list[float], owner: int) -> None:
         loads[owner] += self.dense
-        for rank in self.members:
-            loads[rank] += self.packed / len(self.members)
+        for length, members, counts in self.shards():
+            weights = counts or (1,) * len(members)
+            total = sum(weights)
+            for rank, n in zip(members, weights, strict=True):
+                loads[rank] += length * n / total
 
 
 class JointRouter:
     """Frontend view of rank demand and this client's unacknowledged arrivals."""
 
-    def __init__(self, world: int, client: int):
+    def __init__(self, world: int, client: int, max_packed_requests: int = 1):
+        self.max_packed_requests = max_packed_requests
         self.client = client
         self.revisions = [-1] * world
         self.snapshots = [RankWork(0, 0, (), -1, -1)] * world
-        self.pending: dict[str, tuple[int, tuple[int, ...], int, int]] = {}
+        self.pending: dict[
+            str, tuple[int, tuple[int, ...], int, tuple[int, ...], tuple[int, ...]]
+        ] = {}
         self.by_ticket: dict[int, str] = {}
         self.extra_work = [0.0] * world
         self.extra_pages = [0] * world
@@ -259,36 +401,39 @@ class JointRouter:
             ):
                 self.release(rid)
 
-    def reserve(self, request_id, members, length, pages):
+    def reserve(self, request_id, members, length, pages, counts=()):
+        counts = counts or (1,) * len(members)
+        pages = (pages,) * len(members) if isinstance(pages, int) else pages
         self.release(request_id)
         self.next_ticket += 1
-        self.pending[request_id] = (self.next_ticket, members, length, pages)
+        self.pending[request_id] = (self.next_ticket, members, length, pages, counts)
         self.by_ticket[self.next_ticket] = request_id
-        self._adjust(members, length, pages, 1)
+        self._adjust(members, length, pages, counts, 1)
         return self.next_ticket
 
     def release(self, request_id):
         entry = self.pending.pop(request_id, None)
         if entry is not None:
-            ticket, members, length, pages = entry
+            ticket, members, length, pages, counts = entry
             del self.by_ticket[ticket]
-            self._adjust(members, length, pages, -1)
+            self._adjust(members, length, pages, counts, -1)
 
-    def _adjust(self, members, length, pages, sign):
-        for rank in members:
-            self.extra_work[rank] += sign * length / len(members)
-            self.extra_pages[rank] += sign * pages
+    def _adjust(self, members, length, pages, counts, sign):
+        for rank, n, reserved in zip(members, counts, pages, strict=True):
+            self.extra_work[rank] += sign * length * n / sum(counts)
+            self.extra_pages[rank] += sign * reserved
             self.extra_leases[rank] += sign * (len(members) > 1)
 
     def view(self):
         loads = self.extra_work.copy()
-        available = [n == 0 for n in self.extra_leases]
+        occupancy = self.extra_leases.copy()
         free = [
             s.free_pages - self.extra_pages[r] if s.free_pages >= 0 else float("inf")
             for r, s in enumerate(self.snapshots)
         ]
         for owner, work in enumerate(self.snapshots):
             work.distribute(loads, owner)
-            for rank in work.members:
-                available[rank] = False
-        return loads, available, free
+            for _, members, _ in work.shards():
+                for rank in members:
+                    occupancy[rank] += 1
+        return loads, [n < self.max_packed_requests for n in occupancy], free

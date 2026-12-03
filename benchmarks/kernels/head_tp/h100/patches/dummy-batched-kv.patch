@@ -1,0 +1,18 @@
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -524,11 +524,13 @@
+         ):
+             return None
+         if self.is_head_sharded(request.request_id):
+-            if num_new_computed_tokens or num_external_computed_tokens:
++            if num_new_computed_tokens or (
++                num_external_computed_tokens and not getattr(self, "packed_dummy_history", False)
++            ):
+                 raise ValueError("packed KV cannot adopt full-head prefix blocks")
+             end = min(
+                 self.max_model_len,
+-                request.num_computed_tokens + num_new_tokens + num_lookahead_tokens,
++                request.num_computed_tokens + num_external_computed_tokens + num_new_tokens + num_lookahead_tokens,
+             )
+             packed_slot = self.packed_slots.get(request.request_id)
+             capacity = packed_slot[1] if packed_slot else self.packed_capacity

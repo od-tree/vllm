@@ -20,6 +20,11 @@ class StagedCollectives(GroupHeadTPDecode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--staged-gloo", action="store_true")
+    parser.add_argument(
+        "--unequal",
+        action="store_true",
+        help="Exercise TP2 1+3, 3+1 and 2+2 on one graph",
+    )
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     device_index = rank % torch.cuda.device_count() if args.staged_gloo else rank
@@ -43,6 +48,7 @@ def main():
         rank,
         dist.group.WORLD,
         None,
+        shard_slots=3 if args.unequal else None,
     )
     # Row 0 is ordinary local decode, row 1 is packed on its owner.
     table = torch.tensor([[7] * 5, [0] * 5], device=device, dtype=torch.int32)
@@ -72,10 +78,17 @@ def main():
         4: [[(1, 3), (2, 0)], [(3, 0, 2, 1)], [(0, 2)]],
         6: [[(5, 2, 4, 0), (1, 3)]],
     }[world]
+    if args.unequal and world == 2:
+        phases = [[(1, 0)], [(0, 1)], [(0, 1)]]
     prompt = 4 * block - 1
     for phase, groups in enumerate(phases):
         members = next((m for m in groups if rank in m), ())
         owner = members[0] if members else None
+        counts = (h // len(members),) * len(members) if members else ()
+        if args.unequal and world == 2:
+            counts = ((1, 3), (3, 1), (2, 2))[phase]
+        elif args.unequal and len(members) == 2:
+            counts = (1, 3) if owner % 2 else (3, 1)
         request = f"packed-{owner}"
         cache.zero_()
         if members:
@@ -83,7 +96,15 @@ def main():
             physical = list(range(1, 5))
             offset = rank % len(physical)
             physical = physical[offset:] + physical[:offset]
-            decode.change_layout("pack", owner, request, physical, [], 0, members)
+            needed = (
+                ((prompt + 3 + block - 1) // block) * counts[members.index(rank)]
+                + h
+                - 1
+            ) // h
+            physical = physical[:needed]
+            decode.change_layout(
+                "pack", owner, request, physical, [], 0, members, counts
+            )
         histories = {}
         for m in groups:
             torch.manual_seed(700 + 17 * phase + m[0])
@@ -171,8 +192,8 @@ def main():
                     rtol=0.015,
                 )
         if members:
-            heads = h // len(members)
-            first = members.index(rank) * heads
+            heads = counts[members.index(rank)]
+            first = sum(counts[: members.index(rank)])
             positions = torch.arange(prompt + 3, device=device)
             stored = cache.view(-1, block, 2 * d)[
                 decode.shard_table[positions // block].long(),

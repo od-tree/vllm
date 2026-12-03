@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run with torchrun --standalone --nproc-per-node=4. CPU Gloo, no model weights."""
 
+import argparse
 from types import SimpleNamespace
 
 import torch
@@ -19,6 +20,9 @@ class AdmissionManager(SimpleNamespace):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batched", action="store_true")
+    batch = parser.parse_args().batched
     dist.init_process_group("gloo")
     rank = dist.get_rank()
     assert dist.get_world_size() == 4
@@ -35,8 +39,16 @@ def main():
         max_model_len=3072,
         packed_request=None,
         packed_capacity=0,
+        packed_slots={},
     )
-    options = {"enabled": True, "admission": "load", "tp_sizes": [2, 4]}
+    options = {
+        "enabled": True,
+        "admission": "load",
+        "tp_sizes": [2, 4],
+        "head_splits": [[1, 3], [3, 1]],
+    }
+    if batch:
+        options["max_packed_requests"] = 2
     config = SimpleNamespace(
         additional_config={"head_tp": options},
         kv_transfer_config=None,
@@ -52,7 +64,8 @@ def main():
 
     def record_worker_rpc(method, args):
         assert method == "change_head_tp_layout"
-        assert rank in args[-1]
+        if not batch:
+            assert rank in args[6]
         changes.append(args[0])
 
     engine = SimpleNamespace(
@@ -65,6 +78,44 @@ def main():
         vllm_config=config,
     )
     coordinator = PackedKVCoordinator(engine, options)
+
+    if batch:
+        # The same owner and least-loaded helper hold two leases. A third
+        # forced request must wait, and can reuse the first slot after abort.
+        def submit(name, counts):
+            params = SamplingParams(max_tokens=8, extra_args={"head_tp_heads": counts})
+            scheduler.requests[name] = Request(name, [1] * 1020, params, None)
+            manager.head_tp_offers[name] = None
+
+        if rank == 0:
+            submit("A", [1, 3])
+            submit("B", [3, 1])
+        # Pin background demand to ranks 2/3 to keep both requests on (0,1).
+        if rank >= 2:
+            scheduler.running.append(
+                Request("dense", [1] * 1020, SamplingParams(max_tokens=8), None)
+            )
+        coordinator.confirm_offers()
+        a, b = coordinator.leases[:2]
+        assert (a.request, b.request) == ("A", "B") and a.members == b.members == (0, 1)
+        assert a.member_pages == (2, 4) and b.member_pages == (4, 2)
+        assert pool.get_num_free_blocks() == initial_free - (6 if rank < 2 else 0)
+        if rank == 0:
+            assert manager.packed_slots == {"A": (0, 1280), "B": (1, 1280)}
+            submit("C", [2, 2])
+        coordinator.confirm_offers()
+        if rank == 0:
+            assert "C" in manager.head_tp_offers
+            del scheduler.requests["A"]
+        coordinator.confirm_offers()
+        assert coordinator.leases[0].request == "C" and coordinator.leases[1] is b
+        if rank == 0:
+            assert set(manager.packed_slots) == {"B", "C"}
+            scheduler.requests.clear()
+        coordinator.confirm_offers()
+        assert pool.get_num_free_blocks() == initial_free and not manager.packed_slots
+        dist.destroy_process_group()
+        return
 
     def offer(width):
         request_id = f"r{rank}"
@@ -124,6 +175,27 @@ def main():
     assert pool.get_num_free_blocks() == initial_free
     assert not any(lease.request for lease in coordinator.leases)
     assert changes == ["pack", "drop", "pack", "drop"]
+    for counts in ((1, 3), (3, 1)):
+        if rank == 2:
+            params = SamplingParams(
+                max_tokens=8, extra_args={"head_tp_heads": list(counts)}
+            )
+            scheduler.requests["unequal"] = Request("unequal", [1] * 1020, params, None)
+            manager.head_tp_offers["unequal"] = None
+        coordinator.confirm_offers()
+        lease = coordinator.leases[2]
+        assert lease.members == (2, 0) and lease.head_counts == counts
+        pages = (2, 4) if counts == (1, 3) else (4, 2)
+        assert lease.member_pages == pages
+        local = pages[lease.members.index(rank)] if rank in lease.members else 0
+        assert pool.get_num_free_blocks() == initial_free - local
+        if rank == 2:
+            loads = [0.0] * 4
+            coordinator.route_work().distribute(loads, 2)
+            assert loads == [1020 * counts[1] / 4, 0, 1020 * counts[0] / 4, 0]
+            scheduler.requests.clear()
+        coordinator.confirm_offers()
+        assert pool.get_num_free_blocks() == initial_free
     dist.destroy_process_group()
 
 

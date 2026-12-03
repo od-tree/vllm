@@ -201,6 +201,7 @@ class KVCacheManager:
         self.head_tp_offers: dict[str, None] | None = None
         self.packed_request: str | None = None
         self.packed_capacity = 0
+        self.packed_slots: dict[str, tuple[int, int]] = {}
         self.packed_growth_reserve = 0
         self.head_tp_dense_limit = None
         self.block_pool = self.coordinator.block_pool
@@ -255,6 +256,9 @@ class KVCacheManager:
         self.prefix_cache_stats = PrefixCacheStats()
         return stats
 
+    def is_head_sharded(self, request_id: str) -> bool:
+        return request_id == self.packed_request or request_id in self.packed_slots
+
     def requires_packed_kv(self, request: Request) -> bool:
         if self.head_tp_dense_limit is None:
             return False
@@ -262,7 +266,10 @@ class KVCacheManager:
         bound = min(self.max_model_len, request.num_prompt_tokens + request.max_tokens)
         explicit = bool(
             request.sampling_params
-            and (request.sampling_params.extra_args or {}).get("head_tp_size")
+            and (
+                {"head_tp_size", "head_tp_heads"}
+                & (request.sampling_params.extra_args or {}).keys()
+            )
         )
         return (
             explicit
@@ -272,7 +279,7 @@ class KVCacheManager:
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""
-        return self.enable_caching and request.request_id != self.packed_request and request.prefix_cache_hit_limit != 0
+        return self.enable_caching and not self.is_head_sharded(request.request_id) and request.prefix_cache_hit_limit != 0
 
     def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None:
         # Don't count a request that skipped the cache lookup.
@@ -512,18 +519,20 @@ class KVCacheManager:
             )
 
         if (
-            request.request_id != self.packed_request
+            not self.is_head_sharded(request.request_id)
             and self.requires_packed_kv(request)
         ):
             return None
-        if request.request_id == self.packed_request:
+        if self.is_head_sharded(request.request_id):
             if num_new_computed_tokens or num_external_computed_tokens:
                 raise ValueError("packed KV cannot adopt full-head prefix blocks")
             end = min(
                 self.max_model_len,
                 request.num_computed_tokens + num_new_tokens + num_lookahead_tokens,
             )
-            if end > self.packed_capacity:
+            packed_slot = self.packed_slots.get(request.request_id)
+            capacity = packed_slot[1] if packed_slot else self.packed_capacity
+            if end > capacity:
                 return None
             # Preserve the native token-slot table shape. These entries own
             # zero physical pages; packed attention has its own address table.
@@ -841,7 +850,7 @@ class KVCacheManager:
                 that are already cached and tokens to be cached.
 
         """
-        if self.enable_caching and request.request_id != self.packed_request:
+        if self.enable_caching and not self.is_head_sharded(request.request_id):
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(

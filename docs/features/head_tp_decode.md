@@ -107,7 +107,7 @@ that order, so neither contiguous GPU IDs nor owner rank zero are required.
 For width W each member owns H/W KV heads and reserves
 `ceil(token_budget / (W * block_size))` physical pages. Native requests still
 use whole-head pages. The partition stays fixed until the request finishes or
-is preempted. On deployments larger than two ranks a rank may join one
+is preempted. With the default single-lease executor on deployments larger than two ranks a rank may join one
 packed lease at a time and continue serving ordinary local rows. DP4 can
 run two disjoint TP2 leases or one TP4. DP6 can run TP4 and TP2 together.
 The heuristic uses a width-dependent communication penalty; calibrate it
@@ -134,6 +134,80 @@ NCCL for graph or performance measurements.
 The four-process CPU diagnostic `benchmarks/kernels/head_tp/check_group_leases.py`
 checks queuing a required TP4 request while two TP2 leases are active, admitting
 it after both pairs release their pages, and returning all pages to the pools.
+
+### Multiple sharded requests in one batch
+
+In internal `admission=load` mode, set `"max_packed_requests":2` inside
+`head_tp` to allow a worker to own or help two resident requests at once.
+The default of 1 retains the single-request execution paths. The limit
+bounds leases on each participating rank, including the owner. An explicit
+request waits when its group lacks a slot or enough KV pages. Each lease has
+an owner-local slot and its own page budget, address table and lifetime.
+The normal wave boundary drains submitted work before retirement or reuse.
+Ordinary local requests may run alongside the sharded rows.
+
+The batched executor separates the two decode layouts:
+
+- **UniformBatchDecode** assigns each participating request a fixed stride
+  of KV-head rows on a worker. A batch of equal-width TP2 requests uses
+  contiguous `[request, local head]` rows.
+- **VariableBatchDecode** computes the prefix sum of each request's actual
+  local head count independently on every member. A batch with at least one
+  unequal partition uses this executor, including its symmetric requests.
+
+Both layouts consume a per-request position and query count piggybacked on
+the DP shape handshake. Each decode layer gathers the owners' Q/K/V packets,
+runs one paged FA call over the ordinary and packed rows, then gathers and
+places O by owner batch row and global head. Both ranks use the same graph
+class for a step, even when a helper has no local requests. With configured
+unequal layouts the batched service captures separate fixed- and variable-stride
+graphs. Capture space and padded communication grow with the configured limit.
+Chunked prefill and mixed steps use an eager causal path. A service configured
+for multiple slots uses the batched executor even when only one slot is active.
+
+For example, start the existing server with
+`--additional-config '{"head_tp":{"enabled":true,"admission":"load","max_packed_requests":2,"head_splits":[[1,3],[3,1]]}}'`.
+Send concurrent requests with `vllm_xargs.head_tp_heads` set to `[2,2]` on
+both, or to `[1,3]` and `[3,1]` respectively. Run
+`torchrun --standalone --nproc-per-node=2 benchmarks/kernels/head_tp/check_batch_decode.py`
+for numerical checks and
+`torchrun --standalone --nproc-per-node=4 benchmarks/kernels/head_tp/check_group_leases.py --batched`
+for the CPU Gloo slot reuse and waiting checks.
+
+### Unequal KV head counts for TP2
+
+For Qwen3 with four KV heads, opt in at startup with
+`--additional-config '{"head_tp":{"enabled":true,"admission":"load","routing":"joint","tile":"work","head_splits":[[1,3],[3,1]]}}'`.
+A completion or chat request can then require `"vllm_xargs":{"head_tp_heads":[1,3]}`.
+The first count belongs to the owner; the remaining contiguous KV heads and
+their associated query heads belong to the helper. The counts imply TP2.
+If `head_tp_size` is also provided it must agree. Use `[2,2]` for a forced
+equal control. Ordinary requests retain equal-group selection by default.
+With `"auto_head_split":true` the placement policy can also consider the
+configured unequal alternatives. The optional `asymmetric_extra_us` adds a
+per-attention-layer execution cost to the unequal candidates (default zero);
+it can be calibrated from matched graph measurements. A forced split still
+honors its requested counts. Compare on the target workload before turning
+on automatic selection.
+
+The planner charges L × k/H tokens of work to the member assigned k of H
+heads. Each member reserves `ceil(ceil(token_budget/block_size) * k / H)`
+whole pages. Within complete page groups, consecutive token blocks of the
+same head occupy adjacent slots; the final partial group uses its own compact
+mapping. The layout stays fixed for the lease. Explicit head counts wait for
+a feasible group. An unequal lease is exclusive among packed requests on its
+members, which can still run ordinary local attention.
+
+On two devices, the equal split retains the specialized packet kernels and
+its captured graph. Enabling unequal layouts adds a packed graph for the
+general executor, with a fixed number of padded head slots sized for the
+largest configured shard. Switching between `1+3` and `3+1` reuses that graph.
+The extra capture and buffer capacity cost memory. Run
+`torchrun --standalone --nproc-per-node=2 benchmarks/kernels/head_tp/check_group_decode.py --unequal`
+to compare the general executor with dense reference attention across a page
+boundary and inspect the stored KV bytes. The serving checker accepts
+`--head-counts 1 3` to validate the HTTP layout, conflicting widths and
+greedy outputs against a saved local reference.
 
 ## Choose the parallel layout during prefill
 

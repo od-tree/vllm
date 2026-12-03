@@ -16,6 +16,9 @@ from vllm.v1.head_tp_admission import (
     AdmissionRow,
     LoadAdmission,
     RankWork,
+    configured_head_splits,
+    packed_request_limit,
+    shard_pages,
     supported_tp_sizes,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, iter_layer_specs
@@ -30,6 +33,9 @@ class Lease:
     blocks: list = field(default_factory=list)
     budget: int = 0
     members: tuple[int, ...] = ()
+    head_counts: tuple[int, ...] = ()
+    member_pages: tuple[int, ...] = ()
+    slot: int = -1
 
 
 def prefill_candidates(running, front):
@@ -93,16 +99,32 @@ class PackedKVCoordinator:
             engine.publish_dp_lb_stats
             and frontend_load_options(engine.vllm_config) is not None
         )
+        if options.get("head_splits") and not self.frontend:
+            raise ValueError("asymmetric heads require internal load admission")
         if self.frontend:
+            self.head_splits = configured_head_splits(
+                options, spec.num_kv_heads, self.tp_sizes
+            )
+            self.auto_head_split = (
+                options.get("auto_head_split", False)
+                and self.cost_model.routing != "shadow"
+            )
             self.manager.head_tp_offers = {}
         if self.world_size > 2 and not self.frontend:
             raise ValueError("multi-rank Head-TP requires internal DP load admission")
-        self.leases = [Lease() for _ in range(self.world_size)]
+        self.slot_limit = packed_request_limit(options)
+        if self.slot_limit > 1 and not self.frontend:
+            raise ValueError("batched head shards require internal load admission")
+        self.leases = [Lease() for _ in range(self.world_size * self.slot_limit)]
         self.step = 0
         self.local_fallbacks: set[str] = set()
 
-    def _has_live_owner(self):
-        request = self.engine.scheduler.requests.get(self.leases[self.rank].request)
+    def _owned_slots(self):
+        start = self.rank * self.slot_limit
+        return range(start, start + self.slot_limit)
+
+    def _has_live_owner(self, slot):
+        request = self.engine.scheduler.requests.get(self.leases[slot].request)
         return (
             request is not None
             and not request.is_finished()
@@ -112,12 +134,15 @@ class PackedKVCoordinator:
     def route_work(self, *, include_tickets=True):
         """Demand attributable to this owner at the next full decode batch."""
         sched = self.engine.scheduler
-        lease = self.leases[self.rank]
-        packed_request = sched.requests.get(lease.request)
-        dense, packed = 0, 0
+        owned = {
+            self.leases[i].request: self.leases[i]
+            for i in self._owned_slots()
+            if self.leases[i].request is not None
+        }
+        dense = 0
         tickets = []
         for req in sched.running:
-            if req is packed_request:
+            if req.request_id in owned:
                 continue
             dense += max(req.num_computed_tokens, req.num_prompt_tokens)
             if include_tickets and req.head_tp_ticket:
@@ -131,33 +156,46 @@ class PackedKVCoordinator:
                 req is None
                 or req.is_finished()
                 or req.status in (RequestStatus.RUNNING, RequestStatus.PREEMPTED)
-                or req is packed_request
+                or rid in owned
             ):
                 self.local_fallbacks.discard(rid)
             else:
                 dense += max(req.num_computed_tokens, req.num_prompt_tokens)
                 if include_tickets and req.head_tp_ticket:
                     tickets.append((req.client_index, req.head_tp_ticket))
-        if packed_request is not None and self._has_live_owner():
-            packed = max(
-                packed_request.num_computed_tokens, packed_request.num_prompt_tokens
+        shards = []
+        for rid, lease in owned.items():
+            req = sched.requests.get(rid)
+            live = (
+                req is not None
+                and not req.is_finished()
+                and req.status != RequestStatus.PREEMPTED
             )
-            if include_tickets and packed_request.head_tp_ticket:
-                tickets.append(
-                    (packed_request.client_index, packed_request.head_tp_ticket)
+            shards.append(
+                (
+                    max(req.num_computed_tokens, req.num_prompt_tokens) if live else 0,
+                    lease.members,
+                    lease.head_counts,
                 )
+            )
+            if include_tickets and live and req.head_tp_ticket:
+                tickets.append((req.client_index, req.head_tp_ticket))
+        packed, members, head_counts = shards[0] if shards else (0, (), ())
         return RankWork(
             dense,
             packed,
-            lease.members,
+            members,
             self.pool.get_num_free_blocks(),
             self.pool.num_gpu_blocks - 1,
             tuple(tickets),
+            head_counts,
+            tuple(shards[1:]),
         )
 
     def admission_event(self):
-        released = (
-            self.leases[self.rank].request is not None and not self._has_live_owner()
+        released = any(
+            self.leases[i].request is not None and not self._has_live_owner(i)
+            for i in self._owned_slots()
         )
         return torch.tensor(
             int(released or bool(self.manager.head_tp_offers)), dtype=torch.int32
@@ -168,7 +206,7 @@ class PackedKVCoordinator:
         sched = self.engine.scheduler
         pending = self.manager.head_tp_offers
         assert pending is not None
-        offer = None
+        candidates = []
         for req_id in list(pending):
             req = sched.requests.get(req_id)
             if req is None or req.status not in (
@@ -194,25 +232,28 @@ class PackedKVCoordinator:
                 if req.sampling_params
                 else None,
                 req.head_tp_members,
+                tuple((req.sampling_params.extra_args or {}).get("head_tp_heads", ()))
+                if req.sampling_params
+                else (),
             )
-            if offer is None or (required, req.num_prompt_tokens) > (
-                offer[2],
-                offer[3],
-            ):
-                offer = candidate
+            candidates.append(candidate)
+        candidates.sort(key=lambda c: (not c[2], -c[3]))
+        offers = candidates[: self.slot_limit]
+        selected = {c[0] for c in offers}
         # Pass unselected optional prefills back to native scheduling immediately.
         # Mandatory ones remain queued until capacity and a lease are available.
         for req_id in list(pending):
             req = sched.requests[req_id]
-            if (
-                offer is None or req_id != offer[0]
-            ) and not self.manager.requires_packed_kv(req):
+            if (req_id not in selected) and not self.manager.requires_packed_kv(req):
                 req.head_tp_proposed = False
                 if req.head_tp_ticket:
                     self.local_fallbacks.add(req_id)
                 del pending[req_id]
 
-        weighted = self.cost_model.routing in ("joint", "weighted_owner_first")
+        weighted = (
+            self.cost_model.routing in ("joint", "weighted_owner_first")
+            or self.auto_head_split
+        )
         context = (
             self.route_work(include_tickets=False)
             if weighted
@@ -221,7 +262,12 @@ class PackedKVCoordinator:
             )
         )
         states = self.gather(
-            (self._has_live_owner(), offer, self.pool.get_num_free_blocks(), context)
+            (
+                [self._has_live_owner(i) for i in self._owned_slots()],
+                offers,
+                self.pool.get_num_free_blocks(),
+                context,
+            )
         )
         free = [state[2] for state in states]
         if weighted:
@@ -230,49 +276,83 @@ class PackedKVCoordinator:
                 RankWork(*state[3]).distribute(loads, owner)
         else:
             loads = [state[3] for state in states]
-        for owner, (alive, _, _, _) in enumerate(states):
-            lease = self.leases[owner]
-            if lease.request is not None and not alive:
+        for slot, lease in enumerate(self.leases):
+            owner, local_slot = divmod(slot, self.slot_limit)
+            if lease.request is not None and not states[owner][0][local_slot]:
                 self._publish("drop", owner, lease, [], 0)
                 self.pool.free_blocks(lease.blocks)
-                for rank in lease.members:
-                    free[rank] += lease.budget
-                self.leases[owner] = Lease()
+                for rank, pages in zip(lease.members, lease.member_pages, strict=True):
+                    free[rank] += pages
+                self.leases[slot] = Lease()
                 if owner == self.rank:
-                    self.manager.packed_request = None
-                    self.manager.packed_capacity = 0
+                    if self.slot_limit > 1:
+                        del self.manager.packed_slots[lease.request]
+                    else:
+                        self.manager.packed_request = None
+                        self.manager.packed_capacity = 0
 
-        # Capacity-mandated requests win, then longer prompts and lower rank.
         offers = [
-            (owner, candidate)
-            for owner, (_, candidate, _, _) in enumerate(states)
-            if candidate is not None
+            (owner, c)
+            for owner, (_, choices, _, _) in enumerate(states)
+            for c in choices
         ]
-        for owner, (req_id, bound, required, length, width, preferred) in sorted(
-            offers, key=lambda item: (not item[1][2], -item[1][3], item[0])
-        ):
+        for owner, (
+            req_id,
+            bound,
+            required,
+            length,
+            width,
+            preferred,
+            forced,
+        ) in sorted(offers, key=lambda item: (not item[1][2], -item[1][3], item[0])):
             if owner == self.rank and not required:
                 pending.pop(req_id, None)
                 local_request = sched.requests[req_id]
                 local_request.head_tp_proposed = False
                 if local_request.head_tp_ticket:
                     self.local_fallbacks.add(req_id)
-            if self.leases[owner].request is not None:
+            start = owner * self.slot_limit
+            slot = next(
+                (
+                    i
+                    for i in range(start, start + self.slot_limit)
+                    if self.leases[i].request is None
+                ),
+                None,
+            )
+            if slot is None:
                 if weighted and not required:
                     loads[owner] += length
                 continue
-            if weighted:
-                occupied = {rank for lease in self.leases for rank in lease.members}
+            counts = ()
+            width = width or (len(forced) if forced else None)
+            use_layout_planner = weighted or bool(forced) or self.auto_head_split
+            occupancy = [0] * self.world_size
+            for lease in self.leases:
+                for r in lease.members:
+                    occupancy[r] += 1
+            occupied = {r for r, n in enumerate(occupancy) if n >= self.slot_limit}
+            if use_layout_planner:
                 # The two-rank executor can carry reciprocal mandatory leases.
+                reciprocal = (
+                    required
+                    and self.world_size == 2
+                    and self.slot_limit == 1
+                    and len(set(forced)) <= 1
+                    and not any(lease.head_counts for lease in self.leases)
+                )
                 available = [
-                    r not in occupied or (required and self.world_size == 2)
-                    for r in range(self.world_size)
+                    r not in occupied or reciprocal for r in range(self.world_size)
                 ]
                 widths = (width,) if width else self.tp_sizes
-                members = self.cost_model.joint_group(
+                members, counts = self.cost_model.head_placement(
                     loads,
                     length,
                     widths if required else (1, *widths),
+                    layouts=self.head_splits
+                    if self.auto_head_split and not (occupied and reciprocal)
+                    else (),
+                    forced=tuple(forced),
                     pinned=owner,
                     owner_order=range(self.world_size),
                     available=available,
@@ -287,14 +367,15 @@ class PackedKVCoordinator:
                     if not required:
                         loads[owner] += length
                     continue
-            elif self.world_size == 2:
+            elif self.world_size == 2 and self.slot_limit == 1:
                 members = (owner, 1 - owner)
+                if any(lease.head_counts for lease in self.leases):
+                    continue
                 if not required and any(
                     lease.request is not None for lease in self.leases
                 ):
                     continue
             else:
-                occupied = {rank for lease in self.leases for rank in lease.members}
                 members = self.cost_model.select_group(
                     loads,
                     owner,
@@ -308,41 +389,57 @@ class PackedKVCoordinator:
                 )
                 if not members:
                     continue
-            pages = cdiv(bound, len(members) * self.block)
-            if any(free[r] < pages for r in members):
+            pages = (
+                shard_pages(bound, self.block, counts)
+                if counts
+                else (cdiv(bound, len(members) * self.block),) * len(members)
+            )
+            if any(free[r] < n for r, n in zip(members, pages, strict=True)):
                 continue
-            blocks = self.pool.get_new_blocks(pages) if self.rank in members else []
-            lease = Lease(req_id, blocks, pages, members)
+            local_pages = pages[members.index(self.rank)] if self.rank in members else 0
+            blocks = self.pool.get_new_blocks(local_pages) if local_pages else []
+            lease = Lease(req_id, blocks, local_pages, members, counts, pages, slot)
             self._publish("pack", owner, lease, [], 0)
-            self.leases[owner] = lease
+            self.leases[slot] = lease
             if owner == self.rank:
                 self.local_fallbacks.discard(req_id)
                 if required:
                     pending.pop(req_id, None)
                     sched.requests[req_id].head_tp_proposed = False
-                self.manager.packed_request = req_id
-                self.manager.packed_capacity = pages * len(members) * self.block
+                capacity = (
+                    cdiv(bound, self.block) * self.block
+                    if counts
+                    else pages[0] * len(members) * self.block
+                )
+                if self.slot_limit > 1:
+                    self.manager.packed_slots[req_id] = (slot - start, capacity)
+                else:
+                    self.manager.packed_request = req_id
+                    self.manager.packed_capacity = capacity
                 sched.requests[req_id].head_tp_repack_on_resume = True
                 logger.info(
                     "Head-TP prefill admitted owner=%d helper=%d mandatory=%s "
-                    "pages=%d members=%s",
+                    "pages=%d members=%s head_counts=%s member_pages=%s",
                     owner,
                     members[1],
                     required,
-                    pages,
+                    local_pages,
                     members,
+                    counts,
+                    pages,
                 )
-            for rank in members:
-                free[rank] -= pages
-                if weighted:
-                    loads[rank] += length / len(members)
+            weights = counts or (1,) * len(members)
+            for rank, n, reserved in zip(members, weights, pages, strict=True):
+                free[rank] -= reserved
+                if weighted or self.auto_head_split:
+                    loads[rank] += length * n / sum(weights)
 
     def gather(self, value):
         # The engine's stateless Gloo group need not be in c10d's global registry.
         stamp = profile.start()
         raw = json.dumps(value).encode()
         n = torch.tensor([len(raw)], dtype=torch.int64)
-        sizes = [torch.empty_like(n) for _ in self.leases]
+        sizes = [torch.empty_like(n) for _ in range(self.world_size)]
         stamp = profile.finish("encode", self.rank, stamp)
         dist.all_gather(sizes, n, group=self.group)
         stamp = profile.finish("gather_sizes", self.rank, stamp)
@@ -616,7 +713,7 @@ class PackedKVCoordinator:
         self.local.num_cached_block[req] = 0
 
     def _publish(self, action, owner, lease, dense, pos):
-        if lease.members and self.rank not in lease.members:
+        if self.slot_limit == 1 and lease.members and self.rank not in lease.members:
             return
         packed_ids = [b.block_id for b in lease.blocks]
         dense_ids = [b.block_id for b in dense]
@@ -630,6 +727,13 @@ class PackedKVCoordinator:
                 dense_ids,
                 pos,
                 lease.members,
+                *(
+                    (lease.head_counts, lease.slot)
+                    if self.slot_limit > 1
+                    else (lease.head_counts,)
+                    if lease.head_counts
+                    else ()
+                ),
             ),
         )
         log = logger.debug if action == "grow" and len(packed_ids) < 2 else logger.info

@@ -1308,7 +1308,7 @@ class Scheduler(SchedulerInterface):
                 kv = self.kv_cache_manager
                 if (
                     kv.head_tp_offers is not None
-                    and request_id != kv.packed_request
+                    and not kv.is_head_sharded(request_id)
                     and (request.head_tp_proposed or kv.requires_packed_kv(request))
                 ):
                     kv.head_tp_offers[request_id] = None
@@ -1977,6 +1977,15 @@ class Scheduler(SchedulerInterface):
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
             head_tp_step=head_tp_step,
             packed_route=packed_route,
+            packed_batch_routes={
+                slot: (
+                    self.requests[rid].num_computed_tokens,
+                    num_scheduled_tokens[rid],
+                )
+                for rid, (slot, _) in self.kv_cache_manager.packed_slots.items()
+                if rid in num_scheduled_tokens
+            }
+            or None,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

@@ -1793,6 +1793,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         from vllm.v1.head_tp_admission import (
             JointRouter,
             LoadAdmission,
+            configured_head_splits,
+            packed_request_limit,
             supported_tp_sizes,
         )
 
@@ -1807,9 +1809,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 text.num_key_value_heads,
                 options.get("tp_sizes"),
             )
+            self.head_splits = configured_head_splits(
+                options, text.num_key_value_heads, self.head_tp_sizes
+            )
+            self.auto_head_split = options.get("auto_head_split", False)
             self.frontend_admission = LoadAdmission(options, shard_bytes)
-            if self.frontend_admission.routing != "owner_first":
-                self.joint_router = JointRouter(len(self.core_engines), client_index)
+            if self.frontend_admission.routing != "owner_first" or self.head_splits:
+                self.joint_router = JointRouter(len(self.core_engines), client_index, packed_request_limit(options))
             self.head_tp_limit = min(
                 vllm_config.model_config.max_model_len,
                 int(options.get("max_context", vllm_config.model_config.max_model_len)),
@@ -1820,6 +1826,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             len(self.core_engines) * self.client_index
         ) // client_count
 
+    head_splits = ()
+    auto_head_split = False
     frontend_admission = None
     joint_router = None
 
@@ -1860,18 +1868,22 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         limit = config.model_config.max_model_len
         budget = min(length + (request.sampling_params.max_tokens or limit), limit)
         block = config.cache_config.block_size
-        width = (request.sampling_params.extra_args or {}).get("head_tp_size")
+        extras = request.sampling_params.extra_args or {}
+        forced = tuple(extras.get("head_tp_heads", ()))
+        width = extras.get("head_tp_size") or (len(forced) if forced else None)
         sizes = (
             (width,)
             if width
             else ((1, *self.head_tp_sizes) if length <= self.head_tp_limit else (1,))
         )
-        if policy.routing == "weighted_owner_first" and pinned is None:
+        if policy.routing in ("owner_first", "weighted_owner_first") and pinned is None:
             pinned = native_order[0]
-        members = policy.joint_group(
+        members, counts = policy.head_placement(
             loads,
             length,
             sizes,
+            layouts=self.head_splits if self.auto_head_split else (),
+            forced=forced,
             pinned=pinned,
             owner_order=native_order,
             available=available,
@@ -1891,8 +1903,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             request.head_tp_members = members
             if policy.route_reservations:
                 pages = (budget + block * len(members) - 1) // (block * len(members))
+                if counts:
+                    from vllm.v1.head_tp_admission import shard_pages
+
+                    pages = shard_pages(budget, block, counts)
                 request.head_tp_ticket = router.reserve(
-                    request.request_id, members, length, pages
+                    request.request_id, members, length, pages, counts
                 )
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
@@ -1929,7 +1945,15 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             length = length_from_prompt_token_ids_or_embeds(
                 request.prompt_token_ids, request.prompt_embeds
             )
-        if eligible and self.joint_router is not None:
+        if (
+            eligible
+            and self.joint_router is not None
+            and (
+                policy.routing != "owner_first"
+                or self.auto_head_split
+                or (request.sampling_params.extra_args or {}).get("head_tp_heads")
+            )
+        ):
             order = sorted(ring, key=self._native_route_score)
             self._joint_placement(request, pinned, order, length)
         if request.head_tp_members:

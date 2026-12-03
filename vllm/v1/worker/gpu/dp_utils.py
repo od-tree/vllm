@@ -64,6 +64,7 @@ def sync_cudagraph_and_dp_padding(
     allow_skip_drafts: bool = False,
     needs_packed_kv: bool | None = None,
     packed_route: tuple[int, int] | None = None,
+    packed_batch_routes: tuple[tuple[int, int], ...] = (),
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -73,6 +74,8 @@ def sync_cudagraph_and_dp_padding(
     width = 7 if needs_packed_kv is None else 8
     if packed_route is not None:
         width = 9
+    if packed_batch_routes:
+        width = 8 + 2 * len(packed_batch_routes)
     tensor = torch.zeros(width, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
@@ -85,6 +88,11 @@ def sync_cudagraph_and_dp_padding(
         tensor[7][dp_rank] = int(needs_packed_kv)
     if packed_route is not None:
         tensor[8, dp_rank], tensor[7, dp_rank] = packed_route
+    if packed_batch_routes:
+        tensor[7, dp_rank] = int(any(n for _, n in packed_batch_routes))
+        tensor[8:, dp_rank] = torch.tensor(
+            packed_batch_routes, dtype=tensor.dtype
+        ).flatten()
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -98,6 +106,10 @@ def sync_cudagraph_and_dp_padding(
         if packed_route is not None
         else ()
     )
+
+    if packed_batch_routes:
+        # Global index = owner * slots_per_owner + local lease slot.
+        routes = tuple(map(tuple, tensor[8:].T.reshape(-1, 2).tolist()))
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -282,6 +294,7 @@ def dispatch_cg_and_sync_dp(
     dp_sync_state: DPSyncState | None = None,
     needs_packed_kv: bool | None = None,
     packed_route: tuple[int, int] | None = None,
+    packed_batch_routes: tuple[tuple[int, int], ...] = (),
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -393,4 +406,5 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts=allow_skip_drafts,
         needs_packed_kv=needs_packed_kv,
         packed_route=packed_route,
+        packed_batch_routes=packed_batch_routes,
     )

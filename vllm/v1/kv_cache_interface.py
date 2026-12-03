@@ -656,7 +656,11 @@ class FullAttentionSpec(AttentionSpec):
             and int(opts.get("max_context", max_model_len)) >= max_model_len
             and int(opts.get("min_context", 0)) <= max_model_len
         ):
-            from vllm.v1.head_tp_admission import supported_tp_sizes
+            from vllm.v1.head_tp_admission import (
+                configured_head_splits,
+                shard_pages,
+                supported_tp_sizes,
+            )
 
             widths = supported_tp_sizes(
                 vllm_config.parallel_config.data_parallel_size,
@@ -668,6 +672,8 @@ class FullAttentionSpec(AttentionSpec):
                 cdiv(dense_threshold, self.block_size),
                 cdiv(max_model_len, min(widths) * self.block_size),
             )
+            for counts in configured_head_splits(opts, self.num_kv_heads, widths):
+                pages = max(pages, *shard_pages(max_model_len, self.block_size, counts))
             return pages * self.page_size_bytes
         return cdiv(max_model_len, self.block_size) * self.page_size_bytes
 

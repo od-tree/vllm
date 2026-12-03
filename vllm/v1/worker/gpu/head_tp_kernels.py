@@ -101,6 +101,7 @@ def _receive(
     D: tl.constexpr,
     TILE: tl.constexpr,
     PER_HEAD: tl.constexpr,
+    PER_HEAD_OFFSET: tl.constexpr,
 ):
     head = tl.program_id(0)
     src = Packet + head * (G + 2) * D
@@ -111,7 +112,8 @@ def _receive(
     if active:
         page = tl.load(Pages + head).to(tl.int64)
         dim = tl.arange(0, 2 * D)
-        dest = (page * B + tl.load(Offset)) * (2 * D)
+        offset = tl.load(Offset + head) if PER_HEAD_OFFSET else tl.load(Offset)
+        dest = (page * B + offset) * (2 * D)
         tl.store(Cache + dest + dim, tl.load(src + G * D + dim))
 
 
@@ -153,17 +155,18 @@ def prepare_queries_and_packet(q, k, v, queries, packet, decode):
     )
 
 
-def receive(packet, remote_queries, cache, decode, *, live_heads=None):
-    _receive[(decode.half,)](
+def receive(packet, remote_queries, cache, decode, *, live_heads=None, offsets=None):
+    _receive[(remote_queries.shape[0],)](
         packet,
         remote_queries,
         cache,
         decode.remote_pages,
-        decode.offset,
+        decode.offset if offsets is None else offsets,
         decode.incoming if live_heads is None else live_heads,
         decode.block,
         decode.q_per_k,
         decode.d,
         triton.next_power_of_2(decode.q_per_k * decode.d),
         live_heads is not None,
+        offsets is not None,
     )

@@ -60,6 +60,7 @@ class ReplayProfile:
         fields = dict(
             bucket=desc.num_tokens,
             packed=desc.packed_heads,
+            asymmetric_graph=desc.asymmetric_heads,
             lengths=[]
             if dummy
             else batch.num_computed_tokens_np[: batch.num_reqs].tolist(),
