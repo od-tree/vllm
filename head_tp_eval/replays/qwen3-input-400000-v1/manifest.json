@@ -1,0 +1,59 @@
+{
+  "format": "headtp-qwen3-v1",
+  "seed": 20261122,
+  "model": "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8",
+  "model_revision": "61c2ee12e2e018cd6cdcaa3713e6ffd19e7b8086",
+  "source_revision": "8abce29fe3ba0af3cd785b5e533b5b4b22ae70d5",
+  "max_context": null,
+  "poisson_requests_per_second": 1,
+  "prompts": "SHAKE256(ascii(headtp-qwen3-v1/seed/zero_based_row)), little-endian uint16",
+  "workloads": {
+    "short": {
+      "source": "sharegpt4o-mixed-random-60k.csv",
+      "source_sha256": "f30327e86d8977923de7063efe640062716fa359acdbccf206e9928de1356c39",
+      "sha256": "f659dafe94d6340574e7180f3abcc323826dc1fe1204f46eccea336bdb500e58",
+      "prompt_bytes_sha256": "b24b02a901688fb1a2f718de8d5ebe30951e57c566673b5ed4926bf901f59d51",
+      "requests": 60000,
+      "long": 0,
+      "clipped": 0,
+      "input_tokens": 36625694,
+      "required_context": 12893
+    },
+    "issue01": {
+      "source": "sharegpt4o-random_geminiissue_r0.01_n60000_60k.csv",
+      "source_sha256": "6e319608aaaca20656e838812b1188f966e77524c7f56da5feb20661bfdc216b",
+      "sha256": "4477444e5ffa24e32059d490568c1f8a2fdbe52c8d0e08192d1244339b2b9fe8",
+      "prompt_bytes_sha256": "28b817e50f598e7c3f4acfb182f871e100779f2db2ec275a0cbef36f8314ef1f",
+      "requests": 60000,
+      "long": 600,
+      "clipped": 287,
+      "input_tokens": 226545916,
+      "required_context": 401677
+    },
+    "issue05": {
+      "source": "sharegpt4o-random_geminiissue_r0.05_n60000_60k.csv",
+      "source_sha256": "6ea91e1bb2e93ce0afea000f1ea173e49180411cfd7b60d24c5050422be02cef",
+      "sha256": "9cba3efbb900580a4e52dfa77f60ad603ce3bd2831a5a8763aaeee06bda653bb",
+      "prompt_bytes_sha256": "f65339092c43b486a9e9d078fe086bc1d4b5379d864d09673bea31643c21bcd6",
+      "requests": 60000,
+      "long": 3000,
+      "clipped": 1503,
+      "input_tokens": 1001110669,
+      "required_context": 401677
+    },
+    "issue_pool": {
+      "source": "Gemini_Issues_Stats_rename-shuffle.csv",
+      "source_sha256": "c51aac4299ec45e906d36659178de113f894a29c4dc7e2a7c7db3a855678e6b7",
+      "sha256": "3771808594cf530f50ca7f8076c8c9cb9e3fa622d1ab27453d78aa3dc4028d3e",
+      "prompt_bytes_sha256": "241bc731efb321b603b8a39fb653d4aa9c53de5de3162de8ad3696de02cd00f5",
+      "requests": 2776,
+      "long": 2776,
+      "clipped": 1342,
+      "input_tokens": 890037360,
+      "required_context": 401677
+    }
+  },
+  "profile": "input_capped",
+  "required_context": 401677,
+  "max_input": 400000
+}

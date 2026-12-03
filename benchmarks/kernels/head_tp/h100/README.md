@@ -49,6 +49,15 @@ done
 
 The default slice matches the November 29 benchmark with rows 10775–10789.
 Pass a start row and count after the three required arguments to change it.
+For Qwen3.5, point `HEADTP_MODEL_DIR` at the local FP8 config and tokenizer,
+select a few rows that fit `MAX_CONTEXT`, and use `full perf` with `dp`,
+`head` or `tp`. The `tp` mode is static TP2 with EP2. Replaying full prompts
+materializes Gated DeltaNet state. All vLLM modes initialize random weights.
+By default each engine chooses its own `max_num_seqs`. Set
+`HEADTP_MAX_NUM_SEQS` to pass an explicit limit to vLLM or NanoCP.
+To compare at a service-wide ceiling of eight requests, set
+`HEADTP_MAX_NUM_SEQS=4` for DP2 and request-level Head-TP and 8 for static TP2.
+The per-engine token budget can be scaled the same way.
 Each invocation writes to a fresh directory under `/workspace/headtp/runs`.
 `HEADTP_ASYNC_SCHEDULING=1` selects native asynchronous scheduling for the
 `dp` and `head` arms. For Head-TP use a vLLM checkout with the asynchronous
@@ -56,9 +65,25 @@ packed lease boundary in the container (set the image build argument
 `VLLM_REF` to that revision). The original pinned revision retains a
 single in-flight batch for Head-TP. Use `HEADTP_ASYNC_SCHEDULING=0` for the
 synchronous controls.
-`dummy perf` warms once and measures three rounds. `full perf` measures one
-round after the server starts. The NanoCP author's hybrid GQA/CP2 route
-hit a KV-slot mismatch for the 465K row in the previous run.
+`HEADTP_MAX_NUM_BATCHED_TOKENS` sets the per-engine vLLM step budget for
+`dp` and `head` (default 4096). Set it to 8192 to compare larger prefill
+chunks with the same request and packed-slot limits.
+`dummy perf` and `full perf` issue two synthetic warmup requests (64 and 256
+prompt tokens, up to four generated tokens each) on the same engine, then
+replay the selected window once. Warmup and measured requests have separate
+logs. The pinned NanoEngine GQA path previously
+failed on a split prompt because master input rows exceeded local KV slots.
+The Qwen adaptation applies `patches/nano-qwen-owner-prefill.patch` before
+building NanoEngine (including its C++ block manager). For a real prefill
+batch containing a split prompt, each master computes full causal GQA for
+its own prompts. Per layer it installs K and V in the scheduler-assigned
+decode pages; remote spans are transferred in bounded chunks on the SP group.
+The span order follows the P/D migration code. Empty master lanes still
+receive KV for shards they own. Split prompts use private pages because a
+local block hash does not identify a shard's global causal prefix. This
+co-located handoff is specific to the adaptation; label it in full-prefill
+results. Dummy decode and the author's MLA implementation keep their paths.
+The adapter does not distribute the quadratic prefill attention computation.
 
 `torch` runs a separate diagnostic replay. Workers start a bounded CPU/CUDA
 profile after the target request's first emitted token and a 16-step delay.

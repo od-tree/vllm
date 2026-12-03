@@ -202,6 +202,7 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        packed_group_id: int | None = None,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -228,6 +229,8 @@ class KVCacheCoordinator(ABC):
                 retention Mamba reserves a prefill checkpoint only on the chunk
                 reaching it; under dense retention every chunk publishes a
                 state, so it is ignored (0).
+            packed_group_id: Group whose physical pages the Head-TP lease
+                has already reserved. Other groups count their native allocations.
 
         Returns:
             The number of blocks to allocate.
@@ -237,6 +240,8 @@ class KVCacheCoordinator(ABC):
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
+            if i == packed_group_id:
+                continue  # The physical GQA pages are already leased.
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
@@ -318,6 +323,7 @@ class KVCacheCoordinator(ABC):
         num_tokens: int,
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
+        packed_group_id: int | None = None,
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
@@ -331,21 +337,32 @@ class KVCacheCoordinator(ABC):
                 with spec decode, it is num_tokens - num_lookahead_tokens.
             num_encoder_tokens: The number of encoder tokens for allocating
                 blocks for cross-attention.
+            packed_group_id: Full attention group addressed by the lease.
+                Its native token slots contain placeholders.
 
         Returns:
             The new allocated blocks.
 
         """
-        return tuple(
-            manager.allocate_new_blocks(
-                request_id,
+        groups = []
+        for i, manager in enumerate(self.single_type_managers):
+            if i == packed_group_id:
+                row = manager.req_to_blocks[request_id]
+                added = [self.block_pool.null_block] * max(
+                    0, cdiv(num_tokens, manager.block_size) - len(row)
+                )
+                row.extend(added)
+                groups.append(added)
+                continue
+            slots = (
                 num_encoder_tokens
                 if isinstance(manager, CrossAttentionManager)
-                else num_tokens,
-                num_tokens_main_model,
+                else num_tokens
             )
-            for manager in self.single_type_managers
-        )
+            groups.append(
+                manager.allocate_new_blocks(request_id, slots, num_tokens_main_model)
+            )
+        return tuple(groups)
 
     def get_num_cacheable_tokens(
         self, num_computed_tokens: int, kv_cache_group_id: int

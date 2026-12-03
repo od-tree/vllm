@@ -40,6 +40,7 @@ else
     git -C vllm apply "$PWD/bench/patches/dummy-batched-kv.patch"
 fi
 git -C nano apply --ignore-space-change "$PWD/bench/patches/nano-adapt.patch"
+git -C nano apply --ignore-space-change "$PWD/bench/patches/nano-qwen-owner-prefill.patch"
 head_pages_patch="$PWD/vllm/cmake/external_projects/patches/head_tp_per_head_pages.patch"
 if [[ -f "$head_pages_patch" ]] && ! git -C fa3 apply --reverse --check "$head_pages_patch" 2>/dev/null; then
     git -C fa3 apply "$head_pages_patch"
@@ -83,8 +84,8 @@ uv pip install --python vllm-env/bin/python -c bench/vllm-constraints.txt \
     -r vllm/requirements/common.txt cmake ninja 'flashinfer-python==0.7.2.post1' \
     'apache-tvm-ffi==0.1.11' 'nvidia-cudnn-frontend==1.33.0' \
     'nvidia-cutlass-dsl[cu13]==4.8.0' 'quack-kernels==0.6.5' scipy nvtx numba
-sed -i '/^    set(FA3_GEN_SRCS /a\    list(FILTER FA3_GEN_SRCS INCLUDE REGEX "flash_fwd_hdim128_bf16_")' fa3/CMakeLists.txt
-sed -i '/^    target_compile_definitions(_vllm_fa3_C PRIVATE/a\        FLASHATTENTION_DISABLE_HDIM64\n        FLASHATTENTION_DISABLE_HDIM96\n        FLASHATTENTION_DISABLE_HDIM192\n        FLASHATTENTION_DISABLE_HDIM256\n        FLASHATTENTION_DISABLE_HDIMDIFF64\n        FLASHATTENTION_DISABLE_HDIMDIFF192\n        FLASHATTENTION_DISABLE_FP16\n        FLASHATTENTION_DISABLE_FP8' fa3/CMakeLists.txt
+sed -i '/^    set(FA3_GEN_SRCS /a\    list(FILTER FA3_GEN_SRCS INCLUDE REGEX "flash_fwd_hdim(128|256)_bf16_")' fa3/CMakeLists.txt
+sed -i '/^    target_compile_definitions(_vllm_fa3_C PRIVATE/a\        FLASHATTENTION_DISABLE_HDIM64\n        FLASHATTENTION_DISABLE_HDIM96\n        FLASHATTENTION_DISABLE_HDIM192\n        FLASHATTENTION_DISABLE_HDIMDIFF64\n        FLASHATTENTION_DISABLE_HDIMDIFF192\n        FLASHATTENTION_DISABLE_FP16\n        FLASHATTENTION_DISABLE_FP8' fa3/CMakeLists.txt
 cmake -S fa3 -B fa3/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDA_ARCHS=9.0 \
     -DVLLM_PYTHON_EXECUTABLE="$PWD/vllm-env/bin/python" -DNVCC_THREADS=1
 cmake --build fa3/build --target _vllm_fa3_C -j "$MAX_JOBS"

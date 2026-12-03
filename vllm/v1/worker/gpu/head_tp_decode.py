@@ -46,12 +46,13 @@ class HeadTPDecode:
         from vllm.distributed.parallel_state import get_dp_group
         from vllm.utils.import_utils import resolve_obj_by_qualname
         from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
+        from vllm.v1.head_tp import packed_attention_group
 
         config = runner.vllm_config
         text = config.model_config.hf_text_config
         parallel = config.parallel_config
         if (
-            text.model_type != "qwen3_moe"
+            text.model_type not in ("qwen3_moe", "qwen3_5_moe_text")
             or runner.dp_size < 2
             or parallel.tensor_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
@@ -59,19 +60,21 @@ class HeadTPDecode:
             or runner.ubatch_runner is not None
             or runner.dcp_size != 1
             or runner.pcp_manager is not None
-            or len(runner.attn_groups) != 1
-            or len(runner.attn_groups[0]) != 1
         ):
             raise ValueError(
-                "head_tp requires multiple DP workers, Qwen3 MoE, single-token "
-                "decode, one KV group, TP=PP=1 and no microbatching"
+                "head_tp requires multiple DP workers, Qwen3 or Qwen3.5 MoE, "
+                "single-token decode, TP=PP=1 and no microbatching"
             )
-        group = runner.attn_groups[0][0]
+        group_id = packed_attention_group(runner.kv_cache_config)
+        groups = runner.attn_groups[group_id]
         layers = [
             runner.compilation_config.static_forward_context[name]
+            for group in groups
             for name in group.layer_names
         ]
-        if any(not isinstance(layer.impl, FlashAttentionImpl) for layer in layers):
+        if not layers or any(
+            not isinstance(layer.impl, FlashAttentionImpl) for layer in layers
+        ):
             raise ValueError("head_tp requires the FLASH_ATTN backend")
         policy = options.get("policy_class")
         policy = (resolve_obj_by_qualname(policy) if policy else DecodePolicy)(options)
@@ -128,15 +131,19 @@ class HeadTPDecode:
             decode._bindings = tuple(
                 weakref.ref(target)
                 for target in (
-                    group.get_metadata_builder(0),
+                    *(group.get_metadata_builder(0) for group in groups),
                     *(layer.impl for layer in layers),
                 )
             )
-        if decode.block != runner.block_tables.block_sizes[0]:
+        decode.kv_group_id = group_id
+        if decode.asymmetric_backend is not None:
+            decode.asymmetric_backend.kv_group_id = group_id
+        if decode.block != runner.block_tables.block_sizes[group_id]:
             raise ValueError(
                 "head_tp requires matching allocator and kernel block sizes"
             )
-        group.get_metadata_builder(0).head_tp_decode = decode
+        for group in groups:
+            group.get_metadata_builder(0).head_tp_decode = decode
         for layer in layers:
             layer.impl.head_tp_decode = decode
         return decode
@@ -166,10 +173,10 @@ class HeadTPDecode:
             self.h < 2
             or (self.fixed_pair and self.h % 2)
             or q_heads % self.h
-            or self.d != 128
+            or self.d not in (128, 256)
         ):
             raise ValueError(
-                "Head-TP requires GQA, divisible KV heads and head_dim=128"
+                "Head-TP requires GQA, divisible KV heads and head_dim 128 or 256"
             )
         for cache in caches:
             if (
@@ -188,6 +195,8 @@ class HeadTPDecode:
         self.fa_version = (
             3 if torch.cuda.get_device_capability(self.device)[0] == 9 else 2
         )
+        # SM90 BF16 non-local, paged FA3 split planning (tile_size_fwd_sm90).
+        self.split_block_n = 80 if self.d == 256 else 128
         self.limit = split_limit if self.fa_version == 3 else 1
         if not 1 <= self.limit <= 128:
             raise ValueError("head_tp.max_splits must be in [1,128]")
@@ -435,7 +444,7 @@ class HeadTPDecode:
         counts = self.policy.splits(
             lengths,
             heads,
-            block_n=128,
+            block_n=self.split_block_n,
             sms=self.sms,
             limit=self.limit,
             rank=self.rank,

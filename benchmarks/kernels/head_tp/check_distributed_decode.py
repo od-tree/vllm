@@ -1,5 +1,6 @@
 """torchrun --standalone --nproc-per-node=2 check_distributed_decode.py"""
 
+import argparse
 import os
 from unittest.mock import patch
 
@@ -21,12 +22,16 @@ class SwitchingPolicy(DecodePolicy):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-shape", choices=("qwen3", "qwen3.5"), default="qwen3")
+    args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl")
     cpu = dist.new_group(backend="gloo")
     device = torch.device("cuda", rank)
-    h, g, d, rows, block = 4, 8, 128, 2, 256
+    h, g, d = (2, 8, 256) if args.model_shape == "qwen3.5" else (4, 8, 128)
+    rows, block = 2, 256
     pages_per_request = 18
     table = torch.arange(
         1, 1 + rows * pages_per_request, device=device, dtype=torch.int32

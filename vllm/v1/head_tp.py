@@ -33,6 +33,22 @@ HeadTPState = Literal["pending_load", "active", "local"]
 HeadTPKVSource = Literal["cpu_pool", "gpu_copy", "none"]
 
 
+def packed_attention_group(kv_cache_config) -> int:
+    """Identify the single address space leased across DP ranks."""
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, iter_layer_specs
+
+    full = []
+    for i, group in enumerate(kv_cache_config.kv_cache_groups):
+        specs = iter_layer_specs(group.kv_cache_spec)
+        if all(type(s) is FullAttentionSpec and not s.sliding_window for s in specs):
+            full.append(i)
+        elif not all(isinstance(s, MambaSpec) for s in specs):
+            raise ValueError("Head-TP supports full GQA and native recurrent KV groups")
+    if len(full) != 1:
+        raise ValueError("Head-TP requires exactly one full attention KV group")
+    return full[0]
+
+
 def decode_options(config: VllmConfig) -> dict[str, Any] | None:
     """Options for request-level GQA head sharding across DP workers."""
     extra = config.additional_config

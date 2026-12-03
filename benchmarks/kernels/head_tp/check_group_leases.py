@@ -33,6 +33,9 @@ def main():
     )
     manager = AdmissionManager(
         block_pool=pool,
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
         coordinator=SimpleNamespace(
             single_type_managers=[SimpleNamespace(block_size=256, kv_cache_spec=spec)]
         ),

@@ -58,11 +58,25 @@ vllm serve /path/to/Qwen3-30B-A3B-Instruct-2507-FP8 \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
-Use BF16 KV, one full-attention KV group, and equal allocator and kernel page
-sizes. The initial implementation supports head dimension 128, an even number
+Use contiguous LBHNC BF16 KV, one full-attention KV group, and equal allocator
+and kernel page sizes. The packed path accepts head dimensions 128 and 256, an even number
 of KV heads, PP=1 and regular decode. Omit the head_tp configuration for the
 native DPA baseline. For a bounded comparison, set the same graph capture sizes,
 KV page size, EP options and request stream in both runs.
+
+For the text backbone of `Qwen3.5-35B-A3B`, use `--language-model-only`,
+internal DP routing with `admission=load`, and real prompt computation. A TP2
+request assigns one KV head and eight query heads to each rank in the ten full
+attention layers. The thirty Gated DeltaNet layers keep their recurrent state
+on the request owner. Their block tables use the native allocator. The owner
+applies the attention output gate after gathering the head outputs. The H100
+research extension needs BF16 D256 kernels in addition to the Qwen3 D128
+kernels. To check D256 against the FP32 attention reference, run
+`torchrun --standalone --nproc-per-node=2 benchmarks/kernels/head_tp/check_distributed_decode.py --model-shape qwen3.5`.
+Use the full-attention group's resolved block size when testing page
+boundaries. The hybrid cache planner can increase the requested block size
+to align attention pages with recurrent state. With two KV heads, a single
+request can use TP2; a larger DP world can place other requests on other pairs.
 
 With internal DP routing and `admission=load`, V2 can queue the next batch
 while the previous batch is in flight. Both ranks finish the submitted work

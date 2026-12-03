@@ -187,7 +187,7 @@ class BatchedHeadTPDecode(HeadTPDecode):
                 plan = self.policy.splits(
                     [length for _, _, length in spans],
                     [n for _, n, _ in spans],
-                    block_n=128,
+                    block_n=self.split_block_n,
                     sms=self.sms,
                     limit=self.limit,
                     rank=self.rank,

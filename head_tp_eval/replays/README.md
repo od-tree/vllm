@@ -1,5 +1,18 @@
 # Qwen3 decode replays
 
+## 400K input profile
+
+`qwen3-input-400000-v1/` keeps the first 400,000 prompt tokens of longer
+requests. Arrival times, row order and output budgets match `qwen3-1m-v1`.
+In `issue05`, 1,503 of the 60,000 rows are clipped. Row 10777 has 400,000
+input tokens and a budget of 1,407 output tokens. The full trace requires
+a total context of at least 401,677 tokens.
+
+Regenerate with `python head_tp_eval/frozen_replay.py freeze --max-input 400000`.
+For the H100 harness, set `HEADTP_REPLAY_PROFILE=qwen3-input-400000-v1`
+and `HEADTP_REPLAY` to the absolute path of this bundle's `issue05.csv.gz`.
+The default H100 profile continues to verify the original-length CSV.
+
 ## 1M context profile
 
 `qwen3-1m-v1/` sets the maximum total prompt-plus-output length to

@@ -193,7 +193,7 @@ class GroupHeadTPDecode(HeadTPDecode):
                 self.policy.splits(
                     [lengths[i] for i in live],
                     [active[i] for i in live],
-                    block_n=128,
+                    block_n=self.split_block_n,
                     sms=self.sms,
                     limit=self.limit,
                     rank=self.rank,

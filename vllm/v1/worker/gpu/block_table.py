@@ -131,22 +131,26 @@ class BlockTables:
         new_block_ids: tuple[list[int], ...],
         overwrite: bool,
     ) -> None:
-        if overwrite or any(len(ids) for ids in new_block_ids):
-            self._page_ids_changed = True
         for i in range(self.num_kv_cache_groups):
-            start = self.num_blocks.np[i, req_index] if not overwrite else 0
-            block_ids = new_block_ids[i]
-            if self.redirect_writes_to_null_block:
-                block_ids = [0] * len(block_ids)
-            end = start + len(block_ids)
-            row_capacity = self.block_tables[i].gpu.shape[1]
-            if end > row_capacity:
-                raise RuntimeError(
-                    f"Block table write for request {req_index}, group {i} exceeds "
-                    f"row capacity ({end} > {row_capacity})"
-                )
-            self.block_tables[i].stage_write(req_index, start, block_ids)
-            self.num_blocks.np[i, req_index] = end
+            self.stage_group_block_ids(i, req_index, new_block_ids[i], overwrite)
+
+    def stage_group_block_ids(
+        self, group_id: int, req_index: int, block_ids: list[int], overwrite: bool
+    ) -> None:
+        if overwrite or block_ids:
+            self._page_ids_changed = True
+        start = 0 if overwrite else self.num_blocks.np[group_id, req_index]
+        if self.redirect_writes_to_null_block:
+            block_ids = [0] * len(block_ids)
+        end = start + len(block_ids)
+        row_capacity = self.block_tables[group_id].gpu.shape[1]
+        if end > row_capacity:
+            raise RuntimeError(
+                f"Block table write for request {req_index}, group {group_id} exceeds "
+                f"row capacity ({end} > {row_capacity})"
+            )
+        self.block_tables[group_id].stage_write(req_index, start, block_ids)
+        self.num_blocks.np[group_id, req_index] = end
 
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:

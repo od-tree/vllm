@@ -1523,7 +1523,9 @@ class Worker(WorkerBase):
                         // runner.head_tp_decode.block
                     )
                 )
-                runner.block_tables.append_block_ids(index, (ids,), overwrite=True)
+                runner.block_tables.stage_group_block_ids(
+                    runner.head_tp_decode.kv_group_id, index, ids, overwrite=True
+                )
         torch.cuda.synchronize()
 
     def set_head_tp_idle_step(self, step: Any) -> None:

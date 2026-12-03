@@ -2073,7 +2073,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     rows,
                     input_batch.seq_lens,
                     input_batch.num_tokens_after_padding,
-                    block_tables[0],
+                    block_tables[decode.kv_group_id],
                     counts=counts,
                     mixed=not uniform,
                     routes=dp_sync_state.packed_routes,

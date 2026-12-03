@@ -11,7 +11,12 @@ from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import cdiv
 from vllm.v1 import head_tp_profile as profile
-from vllm.v1.head_tp import DecodePolicy, DecodeRow, frontend_load_options
+from vllm.v1.head_tp import (
+    DecodePolicy,
+    DecodeRow,
+    frontend_load_options,
+    packed_attention_group,
+)
 from vllm.v1.head_tp_admission import (
     AdmissionRow,
     LoadAdmission,
@@ -61,9 +66,28 @@ class PackedKVCoordinator:
         self.manager = engine.scheduler.kv_cache_manager
         self.pool = self.manager.block_pool
         self.group = engine.dp_group
-        self.local = self.manager.coordinator.single_type_managers[0]
+        groups = self.manager.kv_cache_config.kv_cache_groups
+        group_id = packed_attention_group(self.manager.kv_cache_config)
+        self.manager.packed_group_id = group_id
+        self.local = self.manager.coordinator.single_type_managers[group_id]
         self.block = self.local.block_size
-        self.manager.head_tp_dense_limit = (self.pool.num_gpu_blocks - 1) * self.block
+        # A lease can outlive several scheduling steps. Leave room for the
+        # owner's native recurrent states, including checkpoint rotation.
+        state_blocks = 0
+        for i, group in enumerate(groups):
+            if i != group_id:
+                spec = next(iter(iter_layer_specs(group.kv_cache_spec)))
+                state_blocks += cdiv(
+                    spec.max_memory_usage_bytes(engine.vllm_config),
+                    spec.page_size_bytes,
+                )
+        self.slot_limit = packed_request_limit(options)
+        # Only packed leases bypass normal page admission. Native requests
+        # already allocate and account for their state in the shared pool.
+        self.state_reserve = state_blocks * self.slot_limit
+        self.manager.head_tp_dense_limit = max(
+            0, self.pool.num_gpu_blocks - 1 - state_blocks
+        ) * self.block
         self.limit = min(
             self.manager.max_model_len,
             int(options.get("max_context", self.manager.max_model_len)),
@@ -99,6 +123,8 @@ class PackedKVCoordinator:
             engine.publish_dp_lb_stats
             and frontend_load_options(engine.vllm_config) is not None
         )
+        if len(groups) > 1 and not self.frontend:
+            raise ValueError("Hybrid Head-TP requires internal DP load admission")
         if options.get("head_splits") and not self.frontend:
             raise ValueError("asymmetric heads require internal load admission")
         if self.frontend:
@@ -112,7 +138,6 @@ class PackedKVCoordinator:
             self.manager.head_tp_offers = {}
         if self.world_size > 2 and not self.frontend:
             raise ValueError("multi-rank Head-TP requires internal DP load admission")
-        self.slot_limit = packed_request_limit(options)
         if self.slot_limit > 1 and not self.frontend:
             raise ValueError("batched head shards require internal load admission")
         self.leases = [Lease() for _ in range(self.world_size * self.slot_limit)]
@@ -185,8 +210,8 @@ class PackedKVCoordinator:
             dense,
             packed,
             members,
-            self.pool.get_num_free_blocks(),
-            self.pool.num_gpu_blocks - 1,
+            max(0, self.pool.get_num_free_blocks() - self.state_reserve),
+            max(0, self.pool.num_gpu_blocks - 1 - self.state_reserve),
             tuple(tickets),
             head_counts,
             tuple(shards[1:]),
@@ -265,7 +290,7 @@ class PackedKVCoordinator:
             (
                 [self._has_live_owner(i) for i in self._owned_slots()],
                 offers,
-                self.pool.get_num_free_blocks(),
+                self.pool.get_num_free_blocks() - self.state_reserve,
                 context,
             )
         )

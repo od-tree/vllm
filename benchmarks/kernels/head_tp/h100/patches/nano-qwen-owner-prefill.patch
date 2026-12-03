@@ -1,0 +1,435 @@
+diff --git a/csrc/nanodeploy/scheduler/block_manager.cpp b/csrc/nanodeploy/scheduler/block_manager.cpp
+index c674ee9..d9285db 100644
+--- a/csrc/nanodeploy/scheduler/block_manager.cpp
++++ b/csrc/nanodeploy/scheduler/block_manager.cpp
+@@ -84,7 +84,22 @@ void BlockManager::allocate(Sequence& seq, int token_idx_from, int token_idx_to)
+     bool    cache_miss = false;
+     int     num_blocks = seq.num_blocks(BlockContextSlot::ACTIVE, sp_idx_);
+ 
++    const auto& counts = seq.block_ctx(BlockContextSlot::ACTIVE).num_dispatched_tokens;
++    // The original prefix key is local-block based and does not identify
++    // a remote span's global causal prefix. Give split prefill private pages.
++    const bool private_pages = private_split_prefill &&
++        std::count_if(counts.begin(), counts.end(), [](int n) { return n > 0; }) > 1;
+     for (int i = 0; i < num_blocks; ++i) {
++        if (private_pages) {
++            if (free_block_ids_.empty()) {
++                throw std::runtime_error("No free blocks available");
++            }
++            const int id = free_block_ids_.front();
++            allocate_block(id);
++            table.push_back(id);
++            seq.block_ctx(BlockContextSlot::ACTIVE).block_location.emplace_back(sp_idx_, id);
++            continue;
++        }
+         auto view = seq.block_view(i, BlockContextSlot::ACTIVE, sp_idx_);
+ 
+         if (view.second == static_cast<size_t>(block_size_)) {
+@@ -154,11 +169,30 @@ bool BlockManager::can_append(Sequence& seq, int num_tokens) const
+     int total_tokens_needed_before = (num_dispatched + block_size_ - 1) / block_size_;
+     int total_tokens_needed_after  = (num_dispatched + num_tokens + block_size_ - 1) / block_size_;
+ 
++    if (private_split_prefill) {
++        total_tokens_needed_before = static_cast<int>(seq.block_table(BlockContextSlot::ACTIVE, sp_idx_).size());
++    }
+     return static_cast<int>(free_block_ids_.size()) >= (total_tokens_needed_after - total_tokens_needed_before);
+ }
+ 
+ bool BlockManager::may_append(Sequence& seq, int num_tokens)
+ {
++    if (private_split_prefill) {
++        // Prefill has sampled one token before the first decode reservation.
++        // Its pending KV may start a new page even if this quantum never
++        // crosses another page boundary.
++        auto& table = seq.block_table(BlockContextSlot::ACTIVE, sp_idx_);
++        const int current = seq.block_ctx().num_dispatched_tokens[sp_idx_];
++        const int target = (current + num_tokens + block_size_ - 1) / block_size_;
++        if (!can_append(seq, num_tokens)) return false;
++        while (static_cast<int>(table.size()) < target) {
++            const int id = free_block_ids_.front();
++            allocate_block(id);
++            table.push_back(id);
++            seq.block_ctx().block_location.emplace_back(sp_idx_, id);
++        }
++        return true;
++    }
+     for (int idx = 0; idx < num_tokens; ++idx) {
+         auto& table = seq.block_table(BlockContextSlot::ACTIVE, sp_idx_);
+ 
+diff --git a/csrc/nanodeploy/scheduler/block_manager.h b/csrc/nanodeploy/scheduler/block_manager.h
+index 1a35519..335c529 100644
+--- a/csrc/nanodeploy/scheduler/block_manager.h
++++ b/csrc/nanodeploy/scheduler/block_manager.h
+@@ -23,6 +23,8 @@ public:
+     static int64_t compute_hash(const std::vector<int>& token_ids, int64_t prefix = -1);
+     static int64_t compute_hash(const int* token_ids, size_t size, int64_t prefix = -1);
+ 
++    bool private_split_prefill = false;
++
+     // Block allocation and deallocation
+     bool can_allocate(Sequence& seq) const;
+     void allocate(Sequence& seq, int token_idx_from = -1, int token_idx_to = -1);
+diff --git a/csrc/python/block_manager_binding.cpp b/csrc/python/block_manager_binding.cpp
+index 363ac03..1a32ba6 100644
+--- a/csrc/python/block_manager_binding.cpp
++++ b/csrc/python/block_manager_binding.cpp
+@@ -28,6 +28,7 @@ void bind_block_manager(py::module_& m)
+                     py::overload_cast<const std::vector<int>&, int64_t>(&BlockManager::compute_hash),
+                     py::arg("token_ids"),
+                     py::arg("prefix") = -1)
++        .def_readwrite("private_split_prefill", &BlockManager::private_split_prefill)
+         .def("can_allocate", &BlockManager::can_allocate)
+         .def("allocate",
+              &BlockManager::allocate,
+diff --git a/nanodeploy/engine/scheduler.py b/nanodeploy/engine/scheduler.py
+index 9377dbc..d1df438 100755
+--- a/nanodeploy/engine/scheduler.py
++++ b/nanodeploy/engine/scheduler.py
+@@ -60,6 +60,11 @@ class Scheduler(_CppScheduler):
+             config.sp_master_selector,
+             config.fixed_sp_size,
+         )
++        from nanodeploy.worker.gqa_prefill import uses_owner_prefill
++        if uses_owner_prefill(config):
++            for dp in range(attention_dp):
++                for manager in self.block_manager(dp).values():
++                    manager.private_split_prefill = True
+         # Store config for compatibility
+         self.engine_id = engine_id
+         self.loop_count = config.loop_count
+diff --git a/nanodeploy/layers/attention.py b/nanodeploy/layers/attention.py
+index ede058b..f53130a 100755
+--- a/nanodeploy/layers/attention.py
++++ b/nanodeploy/layers/attention.py
+@@ -88,7 +88,7 @@ class FlashAttentionImpl:
+         v_cache: torch.Tensor,
+     ):
+         context = get_context()
+-        if k_cache.numel() and v_cache.numel() and not get_context().is_dummy:
++        if context.prefill_kv_ranges is None and k_cache.numel() and v_cache.numel() and not context.is_dummy:
+             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+         sp_rank = get_dist_context().attn_sp_rank
+         sp_size = get_dist_context().attn_sp_world_size
+@@ -107,6 +107,10 @@ class FlashAttentionImpl:
+                 softmax_scale=self.scale,
+                 causal=True,
+             )
++            if context.prefill_kv_ranges is not None:
++                from nanodeploy.worker.gqa_prefill import write_split_kv
++                write_split_kv(k, v, k_cache, v_cache, context.prefill_kv_ranges,
++                               get_dist_context().attn_sp_group)
+         else:  # decode
+             bs, num_head, head_dim = q.shape
+             if use_sp_a2a:
+diff --git a/nanodeploy/worker/context.py b/nanodeploy/worker/context.py
+index f62afbe..797f458 100755
+--- a/nanodeploy/worker/context.py
++++ b/nanodeploy/worker/context.py
+@@ -54,6 +54,7 @@ class Context:
+     context_lens_for_attn: torch.Tensor | None = None
+     prefill_cu_seqlens_q_host: tuple[int, ...] | None = None
+     prefill_has_prefix: bool = False
++    prefill_kv_ranges: list | None = None
+ 
+ 
+ _CONTEXT = Context()
+@@ -97,6 +98,7 @@ def set_context(
+     context_lens_for_attn: Optional[torch.Tensor] = None,
+     prefill_cu_seqlens_q_host: tuple[int, ...] | None = None,
+     prefill_has_prefix: bool = False,
++    prefill_kv_ranges: list | None = None,
+ ):
+     global _CONTEXT
+     _CONTEXT = Context(
+@@ -133,6 +135,7 @@ def set_context(
+         context_lens_for_attn=context_lens_for_attn,
+         prefill_cu_seqlens_q_host=prefill_cu_seqlens_q_host,
+         prefill_has_prefix=prefill_has_prefix,
++        prefill_kv_ranges=prefill_kv_ranges,
+     )
+ 
+ 
+diff --git a/nanodeploy/worker/gqa_prefill.py b/nanodeploy/worker/gqa_prefill.py
+new file mode 100644
+index 0000000..238dabc
+--- /dev/null
++++ b/nanodeploy/worker/gqa_prefill.py
+@@ -0,0 +1,106 @@
++"""Full causal prefill on each request's master; hand off KV to decode shards."""
++
++from dataclasses import dataclass
++
++import torch
++import torch.distributed as dist
++
++
++def uses_owner_prefill(config):
++    return (
++        config.attention_sp > 1
++        and config.mode in ("hybrid", "prefill")
++        and config.hf_config.architectures[0]
++        in ("Qwen3ForCausalLM", "Qwen3MoeForCausalLM")
++    )
++
++
++@dataclass
++class KVRange:
++    owner: int
++    destination: int
++    start: int  # row in the master's packed projection output
++    length: int
++    local_slots: torch.Tensor | None
++
++
++def prepare_split_prefill(seqs, contexts, rank, size, block_size, device):
++    """All ranks derive the same transfer order. Only masters materialize input IDs."""
++    counts = [list(ctx.num_dispatched_tokens) for ctx in contexts]
++    if not any(sum(n > 0 for n in shard) > 1 for shard in counts):
++        return None
++
++    owner_rows = [0] * size
++    input_ids, positions, offsets, ranges = [], [], [0], []
++    for seq, ctx, shard in zip(seqs, contexts, counts, strict=True):
++        if not any(shard):
++            # The runner appends a local ephemeral dummy to empty prefill lanes.
++            continue
++        owner = ctx.master_sp_idx
++        if (
++            len(shard) != size
++            or not 0 <= owner < size
++            or min(shard) < 0
++            or sum(shard) != seq.num_tokens
++        ):
++            raise RuntimeError("invalid GQA prefill token partition")
++        if owner == rank:
++            tokens = seq.token_ids
++            if len(tokens) != seq.num_tokens:
++                raise RuntimeError("split prefill needs the full master token stream")
++            input_ids.extend(tokens)
++            positions.extend(range(len(tokens)))
++            offsets.append(len(input_ids))
++
++        # Match decode's P/D migration convention: contiguous prompt spans in
++        # SP-rank order. Decode's newly sampled token is appended on the master.
++        start = owner_rows[owner]
++        for dst, n in enumerate(shard):
++            if n:
++                slots = None
++                if dst == rank:
++                    pages = list(ctx.sp_block_table[dst])
++                    if len(pages) < (n + block_size - 1) // block_size:
++                        raise RuntimeError(
++                            "prefill shard exceeds its local KV page table"
++                        )
++                    page_ids = torch.tensor(pages, dtype=torch.long, device=device)
++                    idx = torch.arange(n, device=device)
++                    slots = page_ids[idx // block_size] * block_size + idx % block_size
++                ranges.append(KVRange(owner, dst, start, n, slots))
++                start += n
++        owner_rows[owner] = start
++
++    # The dummy participates in EP, but contributes no KV to any request.
++    if not input_ids:
++        input_ids, positions, offsets = [0], [0], [0, 1]
++    return input_ids, positions, offsets, ranges
++
++
++def write_split_kv(k, v, k_cache, v_cache, ranges, group, *, chunk_rows=8192):
++    """Install one layer's K/V before decode, bounding transfer staging memory."""
++    rank = dist.get_rank(group)
++    keys = k_cache.view(-1, *k.shape[1:])
++    values = v_cache.view(-1, *v.shape[1:])
++    for part in ranges:
++        if part.owner == part.destination:
++            if rank == part.owner:
++                start, end = part.start, part.start + part.length
++                keys.index_copy_(0, part.local_slots, k[start:end])
++                values.index_copy_(0, part.local_slots, v[start:end])
++            continue
++        source = dist.get_global_rank(group, part.owner)
++        for offset in range(0, part.length, chunk_rows):
++            count = min(chunk_rows, part.length - offset)
++            if rank == part.owner:
++                start = part.start + offset
++                packet = torch.stack(
++                    (k[start : start + count], v[start : start + count])
++                )
++            else:
++                packet = k.new_empty((2, count, *k.shape[1:]))
++            dist.broadcast(packet, src=source, group=group)
++            if rank == part.destination:
++                slots = part.local_slots[offset : offset + count]
++                keys.index_copy_(0, slots, packet[0])
++                values.index_copy_(0, slots, packet[1])
+diff --git a/nanodeploy/worker/model_runner.py b/nanodeploy/worker/model_runner.py
+index e6aa1ed..5fd5845 100755
+--- a/nanodeploy/worker/model_runner.py
++++ b/nanodeploy/worker/model_runner.py
+@@ -57,6 +57,7 @@ from nanodeploy.worker.ep_context import (
+ from nanodeploy.worker.loader import load_model
+ from nanodeploy.worker.mla_metadata import prepare_decode_mla_metadata
+ from nanodeploy.worker.prefill_logits import compute_prefill_logits
++from nanodeploy.worker.gqa_prefill import prepare_split_prefill, uses_owner_prefill
+ from nanodeploy.worker.random_seed import set_random_seed
+ from nanodeploy.worker.runner_config import get_runner_config, set_runner_config
+ from nanodeploy.worker.sp_context import set_sp_context
+@@ -822,6 +823,22 @@ class ModelRunner:
+         sp_size = get_dist_context().attn_sp_world_size
+         block_size = self.config.kvcache_block_size
+ 
++        if uses_owner_prefill(self.config):
++            device = torch.device("cuda", torch.cuda.current_device())
++            split = prepare_split_prefill(
++                seqs, [s.block_ctx(BlockContextSlot.ACTIVE) for s in seqs],
++                sp_rank, sp_size, block_size, device,
++            )
++            if split is not None:
++                ids, positions, offsets, ranges = split
++                cu = torch.tensor(offsets, dtype=torch.int32, device=device)
++                maximum = max(b - a for a, b in zip(offsets, offsets[1:]))
++                set_context(True, self.config.max_num_seqs, cu, cu, maximum, maximum,
++                            is_dummy=is_dummy, prefill_cu_seqlens_q_host=tuple(offsets),
++                            prefill_kv_ranges=ranges)
++                return (torch.tensor(ids, dtype=torch.long, device=device),
++                        torch.tensor(positions, dtype=torch.long, device=device))
++
+         meta = prepare_prefill_cpp(
+             seqs, sp_rank, sp_size, block_size, self.config.max_num_seqs
+         )
+diff --git a/tests/test_qwen_owner_prefill.py b/tests/test_qwen_owner_prefill.py
+new file mode 100644
+index 0000000..2e389a4
+--- /dev/null
++++ b/tests/test_qwen_owner_prefill.py
+@@ -0,0 +1,131 @@
++"""Regression checks for full owner-side Qwen prefill and sharded decode KV."""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++
++from nanodeploy.worker.gqa_prefill import prepare_split_prefill, write_split_kv
++
++
++def sequence(owner, counts, tables, start):
++    tokens = list(range(start, start + sum(counts)))
++    return (
++        SimpleNamespace(num_tokens=len(tokens), token_ids=tokens),
++        SimpleNamespace(
++            master_sp_idx=owner, num_dispatched_tokens=counts, sp_block_table=tables
++        ),
++    )
++
++
++def plan(items, rank, block_size=4):
++    sequences, contexts = zip(*items)
++    return prepare_split_prefill(sequences, contexts, rank, 2, block_size, "cpu")
++
++
++def test_400k_owner_input_and_shard_capacity():
++    # Equivalent to the failing 413660-input/213660-slot prefill batch.
++    items = [
++        sequence(0, (13660, 0), (list(range(54)), []), 0),
++        sequence(0, (200000, 200000), (list(range(54, 836)), list(range(782))), 17),
++    ]
++    ids, pos, cu, ranges = plan(items, 0, 256)
++    assert len(ids) == 413660 and pos[-1] == 399999 and cu == [0, 13660, 413660]
++    assert sum(r.local_slots.numel() for r in ranges if r.destination == 0) == 213660
++    helper_ids, _, helper_cu, helper_ranges = plan(items, 1, 256)
++    assert helper_ids == [0] and helper_cu == [0, 1]
++    assert (
++        sum(r.local_slots.numel() for r in helper_ranges if r.destination == 1)
++        == 200000
++    )
++
++
++def test_local_prefill_uses_original_path_and_invalid_split_is_rejected():
++    local = sequence(0, (7, 0), ([1, 2], []), 10)
++    assert plan([local], 1) is None
++    bad = sequence(1, (1, 6), ([2], [1]), 20)
++    with pytest.raises(RuntimeError, match="local KV page table"):
++        plan([bad], 1)
++
++
++def check_exchange(rank, rendezvous):
++    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous)
++    try:
++        # Each local row encodes its owner's token and position. Cover both
++        # transfer directions, a local-only request, then a helper-only lane.
++        a = sequence(1, (5, 3), ([2, 0], [3]), 90)
++        b = sequence(0, (1, 5), ([1], [2, 0]), 40)
++        c = sequence(1, (0, 3), ([], [1]), 120)
++        for items in ([a, b, c], [a]):
++            ids, pos, _, ranges = plan(items, rank)
++            key = torch.tensor(list(zip(ids, pos)), dtype=torch.float32).view(-1, 1, 2)
++            k = torch.full((4, 4, 1, 2), -1.0)
++            v = torch.full_like(k, -1.0)
++            write_split_kv(key, key + 13, k, v, ranges, dist.group.WORLD, chunk_rows=2)
++            for seq, ctx in items:
++                count = ctx.num_dispatched_tokens[rank]
++                begin = sum(ctx.num_dispatched_tokens[:rank])
++                for j in range(count):
++                    p = ctx.sp_block_table[rank][j // 4]
++                    expected = torch.tensor(
++                        [seq.token_ids[begin + j], begin + j], dtype=key.dtype
++                    )
++                    torch.testing.assert_close(k[p, j % 4, 0], expected, rtol=0, atol=0)
++                    torch.testing.assert_close(
++                        v[p, j % 4, 0], expected + 13, rtol=0, atol=0
++                    )
++    finally:
++        dist.destroy_process_group()
++
++
++def test_real_two_rank_kv_exchange(tmp_path):
++    mp.spawn(check_exchange, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
++
++
++def test_split_requests_do_not_alias_pages_by_local_prefix():
++    from nanodeploy._cpp import BlockContextSlot, BlockManager, Sequence
++
++    block = Sequence.block_size
++    manager = BlockManager("test", 1, 12, block)
++    manager.private_split_prefill = True
++    seqs = []
++    for suffix in (3, 4):
++        seq = Sequence([1] * block + [suffix] * block, 0.1, 8, True)
++        seq.active("test", 2, 1)
++        ctx = seq.block_ctx(BlockContextSlot.ACTIVE)
++        ctx.master_sp_idx = 0
++        ctx.num_dispatched_tokens = [block, block]
++        manager.allocate(seq)
++        seqs.append(seq)
++    ids = [seq.block_ctx(BlockContextSlot.ACTIVE).sp_block_table[1][0] for seq in seqs]
++    assert ids[0] != ids[1]
++    for seq in seqs:
++        manager.deallocate(seq, BlockContextSlot.ACTIVE)
++    assert manager.num_free_blocks == 12
++
++
++def test_first_decode_allocates_pending_token_at_master_page_boundary():
++    from nanodeploy._cpp import BlockContextSlot, BlockManager, Sequence
++
++    block = Sequence.block_size
++    for capacity in (1, 2):
++        manager = BlockManager("test", 0, capacity, block)
++        manager.private_split_prefill = True
++        seq = Sequence([9] * (2 * block), 0.1, 8, True)
++        seq.active("test", 2, 1)
++        ctx = seq.block_ctx(BlockContextSlot.ACTIVE)
++        ctx.master_sp_idx = 0
++        ctx.num_dispatched_tokens = [block, block]
++        manager.allocate(seq)
++        seq.append_token(3, BlockContextSlot.ACTIVE, 0)
++        assert manager.can_append(seq, 1) == (capacity == 2)
++        assert manager.may_append(seq, 1) == (capacity == 2)
++        if capacity == 2:
++            assert (
++                seq.last_block_page_id(BlockContextSlot.ACTIVE, 0)
++                == ctx.sp_block_table[0][1]
++            )
++        manager.deallocate(seq, BlockContextSlot.ACTIVE)
++        assert manager.num_free_blocks == capacity

@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
-usage() { printf '%s\n' 'Usage: run.sh {dp,head,nano} {dummy,full} {perf,cpu,torch,torch-prefill} [start_row [count]]'; }
+usage() { printf '%s\n' 'Usage: run.sh {dp,head,tp,nano} {dummy,full} {perf,cpu,torch,torch-prefill} [start_row [count]]'; }
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 if [[ $# -lt 3 || $# -gt 5 ]]; then usage >&2; exit 2; fi
 mode=$1 phase=$2 kind=$3
-if [[ ! $mode =~ ^(dp|head|nano)$ || ! $phase =~ ^(dummy|full)$ || ! $kind =~ ^(perf|cpu|torch|torch-prefill)$ ]]; then
+if [[ ! $mode =~ ^(dp|head|tp|nano)$ || ! $phase =~ ^(dummy|full)$ || ! $kind =~ ^(perf|cpu|torch|torch-prefill)$ ]]; then
     usage >&2
     exit 2
 fi
@@ -15,17 +15,31 @@ if [[ $kind == cpu && ( $phase != dummy || $mode != nano ) ]]; then
     exit 2
 fi
 if [[ $kind == torch-prefill && ( $phase != full || $mode == nano ) ]]; then
-    printf '%s\n' 'torch-prefill requires dp or head with full prefill.' >&2
+    printf '%s\n' 'torch-prefill requires a vLLM mode with full prefill.' >&2
     exit 2
 fi
 h100_home=${HEADTP_HOME:-/opt/headtp}
+model=${HEADTP_MODEL_DIR:-"$h100_home/model"}
 work=${HEADTP_WORKDIR:-/workspace/headtp}
 mkdir -p "$work"
 cd "$work"
 trace=${HEADTP_REPLAY:-"$PWD/issue05.csv.gz"}
 start=${4:-10775}
 count=${5:-15}
-export MAX_CONTEXT=${MAX_CONTEXT:-491520} HF_HUB_OFFLINE=1 RAY_USAGE_STATS_ENABLED=0
+model_type=$("$h100_home/vllm-env/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_type"])' "$model/config.json")
+model_args=()
+default_context=491520
+export HEADTP_SERVED_NAME=qwen-2507
+if [[ $model_type == qwen3_5_moe ]]; then
+    if [[ $phase != full || $mode == nano ]]; then
+        echo 'Qwen3.5 GDN state requires real prefill with a vLLM mode.' >&2
+        exit 2
+    fi
+    model_args+=(--language-model-only)
+    default_context=262144
+    HEADTP_SERVED_NAME=qwen35
+fi
+export MAX_CONTEXT=${MAX_CONTEXT:-$default_context} HF_HUB_OFFLINE=1 RAY_USAGE_STATS_ENABLED=0
 test -s "$trace"
 mkdir -p runs
 output=$(mktemp -d "$PWD/runs/$mode-$phase-$kind-$start-XXXXXX")
@@ -44,13 +58,19 @@ if [[ $mode == nano ]]; then
     done
     if [[ $kind == torch ]]; then export HEADTP_NANO_TRACE_TRIGGER="$output/trace-start"; fi
     timeout -k 30 3600 python "$h100_home/bench/replay.py" "$mode" "$phase" "$kind" \
-        "$trace" "$start" "$count" "$output" "$h100_home/model" >"$output/engine.log" 2>&1
+        "$trace" "$start" "$count" "$output" "$model" >"$output/engine.log" 2>&1
 else
     export CUDA_HOME=/usr/local/cuda-13.0
     export PATH="$h100_home/vllm-env/bin:$CUDA_HOME/bin:$PATH" PYTHONPATH="$h100_home/vllm"
     export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=LBHNC VLLM_SKIP_P2P_CHECK=1
     export VLLM_ALLREDUCE_USE_FLASHINFER=0 VLLM_ALLREDUCE_USE_SYMM_MEM=0 OMP_NUM_THREADS=4
-    args=()
+    args=("${model_args[@]}")
+    if [[ -n ${HEADTP_MAX_NUM_SEQS:-} ]]; then
+        args+=(--max-num-seqs "$HEADTP_MAX_NUM_SEQS")
+    fi
+    dp_size=2
+    tp_size=1
+    if [[ $mode == tp ]]; then dp_size=1; tp_size=2; fi
     case ${HEADTP_ASYNC_SCHEDULING:-0} in
         0) args+=(--no-async-scheduling) ;;
         1) args+=(--async-scheduling) ;;
@@ -68,11 +88,12 @@ else
             "$(python -c 'import json,sys; print(json.dumps(dict(profiler="torch", torch_profiler_dir=sys.argv[1], ignore_frontend=True, torch_profiler_with_stack=False)))' "$output/trace")")
         export VLLM_HEAD_TP_PROFILE_DIR="$output/steps"
     fi
-    setsid python -m vllm.entrypoints.cli.main serve "$h100_home/model" \
-        --host 127.0.0.1 --port 18567 --served-model-name qwen-2507 \
-        --tensor-parallel-size 1 --data-parallel-size 2 --enable-expert-parallel \
+    setsid python -m vllm.entrypoints.cli.main serve "$model" \
+        --host 127.0.0.1 --port 18567 --served-model-name "$HEADTP_SERVED_NAME" \
+        --tensor-parallel-size "$tp_size" --data-parallel-size "$dp_size" --enable-expert-parallel \
         --seed 11 --load-format dummy --no-enable-prefix-caching \
-        --max-model-len "$MAX_CONTEXT" --max-num-seqs 8 --max-num-batched-tokens 4096 \
+        --max-model-len "$MAX_CONTEXT" \
+        --max-num-batched-tokens "${HEADTP_MAX_NUM_BATCHED_TOKENS:-4096}" \
         --gpu-memory-utilization 0.87 --attention-backend FLASH_ATTN \
         --attention-config '{"flash_attn_version":3}' --block-size 256 --moe-backend deep_gemm \
         --disable-custom-all-reduce --no-enable-flashinfer-autotune \
@@ -100,5 +121,5 @@ else
     done
     [[ $ready == 1 ]] || { tail -30 "$output/engine.log" >&2; exit 1; }
     timeout -k 5 3600 python "$h100_home/bench/replay.py" "$mode" "$phase" "$kind" \
-        "$trace" "$start" "$count" "$output" "$h100_home/model"
+        "$trace" "$start" "$count" "$output" "$model"
 fi

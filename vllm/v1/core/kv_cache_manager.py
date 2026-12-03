@@ -201,6 +201,7 @@ class KVCacheManager:
         self.head_tp_offers: dict[str, None] | None = None
         self.packed_request: str | None = None
         self.packed_capacity = 0
+        self.packed_group_id = 0
         self.packed_slots: dict[str, tuple[int, int]] = {}
         self.packed_growth_reserve = 0
         self.head_tp_dense_limit = None
@@ -534,15 +535,16 @@ class KVCacheManager:
             capacity = packed_slot[1] if packed_slot else self.packed_capacity
             if end > capacity:
                 return None
-            # Preserve the native token-slot table shape. These entries own
-            # zero physical pages; packed attention has its own address table.
-            mgr = self.coordinator.single_type_managers[0]
-            row = mgr.req_to_blocks[request.request_id]
-            added = [self.block_pool.null_block] * max(
-                0, cdiv(end, mgr.block_size) - len(row)
-            )
-            row.extend(added)
-            return self.create_kv_cache_blocks((added,))
+            if self.num_kv_cache_groups == 1:
+                blocks = self.coordinator.allocate_new_blocks(
+                    request.request_id, end, end, packed_group_id=self.packed_group_id
+                )
+                return self.create_kv_cache_blocks(blocks)
+            if num_external_computed_tokens:
+                raise ValueError("Hybrid Head-TP requires materialized recurrent state")
+            packed_group_id = self.packed_group_id
+        else:
+            packed_group_id = None
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
             if self.retained_hit_group_ids:
@@ -595,6 +597,7 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                packed_group_id=packed_group_id,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             if required_blocks > self.block_pool.get_num_free_blocks():
@@ -630,6 +633,7 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
+            packed_group_id=packed_group_id,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -659,11 +663,12 @@ class KVCacheManager:
             num_tokens_need_slot,
             num_tokens_main_model,
             num_encoder_tokens,
+            packed_group_id=packed_group_id,
         )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
-        if delay_cache_blocks:
+        if delay_cache_blocks or packed_group_id is not None:
             return self.create_kv_cache_blocks(new_blocks)
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens

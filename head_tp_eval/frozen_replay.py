@@ -49,11 +49,19 @@ def compressed_writer(path):
         yield csv.writer(stream, lineterminator="\n")
 
 
-def freeze(source, dest, *, original_lengths=False, max_context=None):
+def freeze(source, dest, *, original_lengths=False, max_context=None, max_input=None):
+    if max_input is not None and (
+        max_input < 1 or original_lengths or max_context is not None
+    ):
+        raise ValueError("max_input must be positive and used on its own")
     if max_context is not None and (original_lengths or max_context < 2):
         raise ValueError("max_context must be at least 2 and requires bounded lengths")
-    context_limit = None if original_lengths else (max_context or CONTEXT)
-    track_required = original_lengths or max_context is not None
+    context_limit = (
+        None if original_lengths or max_input is not None else (max_context or CONTEXT)
+    )
+    track_required = (
+        original_lengths or max_context is not None or max_input is not None
+    )
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         root = Path(tmp) / "bundle"
@@ -75,6 +83,8 @@ def freeze(source, dest, *, original_lengths=False, max_context=None):
         if track_required:
             manifest["profile"] = "original" if original_lengths else "bounded"
             manifest["required_context"] = 0
+        if max_input is not None:
+            manifest.update(profile="input_capped", max_input=max_input)
         for name, filename in SOURCES.items():
             original = subprocess.check_output(
                 [
@@ -119,6 +129,8 @@ def freeze(source, dest, *, original_lengths=False, max_context=None):
                     length = (
                         raw if context_limit is None else min(raw, context_limit - out)
                     )
+                    if max_input is not None:
+                        length = min(raw, max_input)
                     required_context = max(required_context, length + out)
                     kind = "long" if row.get("type") in ("issue", "long") else "short"
                     if i:
@@ -220,6 +232,11 @@ def main():
         help="Keep every source prompt and output length.",
     )
     lengths.add_argument(
+        "--max-input",
+        type=int,
+        help="Cap prompt tokens only, preserving the full source output budget.",
+    )
+    lengths.add_argument(
         "--max-context",
         type=int,
         help="Limit input plus output tokens, preserving the source output budget.",
@@ -237,6 +254,8 @@ def main():
         if dest is None:
             if args.original_lengths:
                 dest = ORIGINAL
+            elif args.max_input is not None:
+                dest = DEFAULT.parent / f"qwen3-input-{args.max_input}-v1"
             elif args.max_context == CONTEXT_1M:
                 dest = ONE_MILLION
             elif args.max_context is not None:
@@ -248,6 +267,7 @@ def main():
             dest,
             original_lengths=args.original_lengths,
             max_context=args.max_context,
+            max_input=args.max_input,
         )
     else:
         export(

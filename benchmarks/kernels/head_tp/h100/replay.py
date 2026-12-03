@@ -19,6 +19,12 @@ from urllib.request import Request, urlopen
 
 BASE_URL = "http://127.0.0.1:18567"
 TRACE_SHA256 = "ffb1c265bfa69fdc554ca5bc9d4f3b53653920e142158349d642e6813960ca02"
+ISSUE05_PROFILES = {
+    "qwen3-1m-v1": (TRACE_SHA256, None),
+    "qwen3-input-400000-v1": (
+        "9cba3efbb900580a4e52dfa77f60ad603ce3bd2831a5a8763aaeee06bda653bb", 400_000
+    ),
+}
 TRACE_STEPS = 16
 
 
@@ -41,8 +47,12 @@ class Row:
 
 
 def read_rows(path, start, count, max_context):
-    if hashlib.sha256(path.read_bytes()).hexdigest() != TRACE_SHA256:
-        raise ValueError("Expected the untruncated qwen3-1m-v1 Issue 5% CSV")
+    profile = os.environ.get("HEADTP_REPLAY_PROFILE", "qwen3-1m-v1")
+    if profile not in ISSUE05_PROFILES:
+        raise ValueError(f"Unknown Issue 5% replay profile: {profile}")
+    checksum, input_cap = ISSUE05_PROFILES[profile]
+    if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+        raise ValueError(f"Expected the frozen {profile} Issue 5% CSV")
     with gzip.open(path, "rt") as stream:
         rows = [
             row
@@ -57,8 +67,10 @@ def read_rows(path, start, count, max_context):
         index, length, budget = (
             int(item[key]) for key in ("row", "input_length", "output_length")
         )
-        if length != int(item["source_input"]) or length + budget > max_context:
-            raise ValueError(f"Row {index} is clipped or exceeds the engine context")
+        source_length = int(item["source_input"])
+        expected = source_length if input_cap is None else min(source_length, input_cap)
+        if length != expected or length + budget > max_context:
+            raise ValueError(f"Row {index} violates {profile} or exceeds the engine context")
         seed = f"headtp-qwen3-v1/20261122/{index}".encode()
         prompt = hashlib.shake_256(seed).digest(length * 2)
         requests.append(
@@ -84,7 +96,26 @@ def post(endpoint, payload):
     )
 
 
-def launch_vllm(args, rows, repetitions):
+def warmed_rounds(rows, max_context, measured_label):
+    # Separate seeds keep even a tiny measured request cold in the prefix cache.
+    warmup = []
+    for i, size in enumerate((64, 256)):
+        length = min(size, max_context - 1)
+        budget = min(4, max_context - length)
+        prompt = hashlib.shake_256(f"headtp-warm-{i}".encode()).digest(2 * length)
+        warmup.append(
+            Row(
+                -1 - i,
+                struct.unpack(f"<{length}H", prompt),
+                budget,
+                0.0,
+                hashlib.sha256(prompt).hexdigest(),
+            )
+        )
+    return (("warm-short", warmup), (measured_label, rows))
+
+
+def launch_vllm(args, rows, rep):
     target = max(rows, key=lambda row: len(row.prompt))
     profile_started = False
 
@@ -98,7 +129,7 @@ def launch_vllm(args, rows, repetitions):
 
     def run(row, body, epoch):
         time.sleep(max(0, epoch + row.arrival - time.perf_counter()))
-        if row is target and args.kind == "torch-prefill":
+        if row is target and rep == "torch-prefill":
             start_profile(delay=2)
         started = time.perf_counter()
         stamps, tokens, usage = [], [], None
@@ -110,7 +141,7 @@ def launch_vllm(args, rows, repetitions):
                 usage = event.get("usage") or usage
                 for choice in event["choices"]:
                     chunk = (choice.get("logprobs") or {}).get("tokens", [])
-                    if chunk and not stamps and row is target and args.kind == "torch":
+                    if chunk and not stamps and row is target and rep == "torch":
                         start_profile(delay=16)
                     stamps.extend([time.perf_counter()] * len(chunk))
                     tokens.extend(chunk)
@@ -133,7 +164,7 @@ def launch_vllm(args, rows, repetitions):
 
     bodies = [
         dict(
-            model="qwen-2507",
+            model=os.environ.get("HEADTP_SERVED_NAME", "qwen-2507"),
             prompt=row.prompt,
             temperature=0,
             max_tokens=row.budget,
@@ -146,22 +177,23 @@ def launch_vllm(args, rows, repetitions):
         for row in rows
     ]
     try:
-        for rep in repetitions:
-            epoch = time.perf_counter() + 0.25
-            with (
-                ThreadPoolExecutor(max_workers=len(rows)) as pool,
-                (args.output / f"{rep}.jsonl").open("w", buffering=1) as log,
-            ):
-                jobs = [pool.submit(run, r, b, epoch) for r, b in zip(rows, bodies)]
-                for job in jobs:
-                    print(json.dumps(job.result()), file=log)
+        epoch = time.perf_counter() + 0.25
+        with (
+            ThreadPoolExecutor(max_workers=len(rows)) as pool,
+            (args.output / f"{rep}.jsonl").open("w", buffering=1) as log,
+        ):
+            jobs = [pool.submit(run, r, b, epoch) for r, b in zip(rows, bodies)]
+            for job in jobs:
+                print(json.dumps(job.result()), file=log)
     finally:
         if profile_started:
             with post("/stop_profile", {}):
                 pass
 
 
-def launch_nano(args, rows, repetitions):
+def launch_nano(args, repetitions):
+    from importlib.util import find_spec
+
     import ray
     from nanodeploy import LLM, SamplingParams
     from nanodeploy.engine.sequence import Sequence
@@ -192,7 +224,6 @@ def launch_nano(args, rows, repetitions):
         ffn_dp=1,
         ffn_ep=2,
         ffn_tp=1,
-        max_num_seqs=8,
         max_num_recv_seqs=8,
         loop_count=args.nano_loop_count,
         routing_strategy="LeastBatch",
@@ -203,10 +234,15 @@ def launch_nano(args, rows, repetitions):
         use_dlslime_rpc=use_dlslime_rpc,
         seed=11,
     )
+    if max_num_seqs := os.environ.get("HEADTP_MAX_NUM_SEQS"):
+        nano_config["max_num_seqs"] = int(max_num_seqs)
     (args.output / "nano-config.json").write_text(
         json.dumps(
             dict(
                 nano_config,
+                qwen_owner_prefill_adapter_installed=(
+                    find_spec("nanodeploy.worker.gqa_prefill") is not None
+                ),
                 profiling_step=args.nano_trace_steps if args.kind == "torch" else 0,
             ),
             indent=2,
@@ -241,7 +277,7 @@ def launch_nano(args, rows, repetitions):
             **profile,
         )
         trigger = Path(os.environ["HEADTP_NANO_TRACE_TRIGGER"]) if profile else None
-        for rep in repetitions:
+        for rep, rows in repetitions:
             cpu_profile = (
                 cProfile.Profile(time.thread_time_ns, 1e-9) if rep == "cpu" else None
             )
@@ -346,7 +382,11 @@ def launch_nano(args, rows, repetitions):
 
 
 def verify_traces(directory, mode):
-    rank_pattern = r"_rank_(\d+)\." if mode == "nano" else r"(?:^|_)dp(\d+)_"
+    if mode == "nano":
+        rank_pattern = r"_rank_(\d+)\."
+    else:
+        axis = "tp" if mode == "tp" else "dp"
+        rank_pattern = rf"(?:^|_){axis}(\d+)_"
     profiles = {}
     for path in sorted(directory.rglob("*.pt.trace.json*")):
         if not path.name.endswith((".pt.trace.json", ".pt.trace.json.gz")):
@@ -373,7 +413,7 @@ def verify_traces(directory, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("dp", "head", "nano"))
+    parser.add_argument("mode", choices=("dp", "head", "tp", "nano"))
     parser.add_argument("phase", choices=("dummy", "full"))
     parser.add_argument("kind", choices=("perf", "cpu", "torch", "torch-prefill"))
     parser.add_argument("trace", type=Path)
@@ -385,7 +425,7 @@ def main():
     if args.start < 0 or args.count < 1:
         parser.error("The row start must be non-negative and count must be positive")
     if args.kind == "torch-prefill" and (args.mode == "nano" or args.phase != "full"):
-        parser.error("torch-prefill requires dp or head with full prefill")
+        parser.error("torch-prefill requires a vLLM mode with full prefill")
     if args.kind == "cpu" and (args.mode != "nano" or args.phase != "dummy"):
         parser.error("cpu requires nano with dummy prefill")
     args.max_context = int(os.environ.get("MAX_CONTEXT", "491520"))
@@ -394,7 +434,9 @@ def main():
         parser.error(
             "Profiling requires a target request with at least 64 output tokens"
         )
-    repetitions = (args.kind,) if args.kind != "perf" else ("warm", "1", "2", "3")
+    repetitions = warmed_rounds(
+        rows, args.max_context, "1" if args.kind == "perf" else args.kind
+    )
     if args.mode == "nano":
         args.nano_loop_count = int(os.environ.get("NANO_LOOP_COUNT", "16"))
         args.nano_rpc = os.environ.get("NANO_RPC_TRANSPORT", "ray")
@@ -407,15 +449,11 @@ def main():
         )
         if args.kind == "torch" and args.nano_trace_steps == 0:
             parser.error("Target output budget is too short for one profiled quantum")
-        if args.kind in ("cpu", "torch"):
-            repetitions = ("warm", args.kind)
-    if args.kind == "perf" and args.phase == "full":
-        repetitions = ("1",)
-        if args.mode != "nano":
-            warmup = read_rows(args.trace, 1368, 5, args.max_context)
-            launch_vllm(args, warmup, ("warm-short",))
-    launch = launch_nano if args.mode == "nano" else launch_vllm
-    launch(args, rows, repetitions)
+    if args.mode == "nano":
+        launch_nano(args, repetitions)
+    else:
+        for rep, batch in repetitions:
+            launch_vllm(args, batch, rep)
     if args.kind in ("torch", "torch-prefill"):
         verify_traces(args.output / "trace", args.mode)
 
