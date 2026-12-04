@@ -58,6 +58,7 @@ By default each engine chooses its own `max_num_seqs`. Set
 To compare at a service-wide ceiling of eight requests, set
 `HEADTP_MAX_NUM_SEQS=4` for DP2 and request-level Head-TP and 8 for static TP2.
 The per-engine token budget can be scaled the same way.
+
 Each invocation writes to a fresh directory under `/workspace/headtp/runs`.
 `HEADTP_ASYNC_SCHEDULING=1` selects native asynchronous scheduling for the
 `dp` and `head` arms. For Head-TP use a vLLM checkout with the asynchronous
@@ -108,6 +109,43 @@ RDMA interface to opt into DLSlime RPC.
 timings, and token materialization. `driver-cpu.pstats` profiles the driver
 thread's CPU time during `LLM.step()`. `nano-config.json` records the runtime
 settings for each replay.
+
+### Qwen3.5 synthetic-history preemption probe
+
+Use a disposable copy of the Qwen3.5 runtime checkout. Run
+`python benchmarks/kernels/head_tp/h100/synthetic-adapt.py --repo /path/to/checkout`
+after applying the hybrid Head-TP changes. Launch the service with prefix
+caching disabled and `DecodeBenchConnector` enabled. Use these
+`kv_connector_extra_config` fields for the controlled test.
+
+```json
+{
+  "qwen35_synthetic_history": true,
+  "qwen35_synthetic_probe": true,
+  "qwen35_force_preemption_probe": true
+}
+```
+
+After a request loses its KV pages, the fixture restores the same synthetic
+prefix of `num_prompt_tokens - 1` positions and the same initial GDN state.
+V2 computes the last prompt token and replays the already-generated token IDs
+at their original positions. Sampling resumes at the first new output
+position. Head-TP retires and reacquires the shared lease at a DP wave boundary.
+
+Run the probe against DP2, static TP2, and the local path of Head-TP.
+
+```bash
+python benchmarks/kernels/head_tp/h100/check_synthetic_preemption.py \
+    --log /path/to/engine.log --block-size 1280 --owner 0
+```
+
+Set `--block-size` to the observed
+attention page size. In the Head-TP service, set `min_context` above the probe's
+prompt length to select the local path for the unforced request. Run the same
+command with `--packed` to force TP2 for both probe streams. The probe checks
+that the recovered stream matches the baseline, that one real preemption
+occurred, and that both packed leases were refilled. Omit the two probe
+flags for throughput measurements.
 
 ## Download breakdown of instance 63068307
 
