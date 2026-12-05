@@ -15,6 +15,8 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1 import head_tp_profile as profile
+from vllm.v1.attention.backends.fa_utils import FA4_HD256_PAGE_SIZE
+from vllm.v1.attention.backends.fa4_paged_kv import expand_head_pages
 from vllm.v1.head_tp import DecodePolicy as DecodePolicy
 from vllm.v1.head_tp import DecodeRow as DecodeRow
 
@@ -76,6 +78,10 @@ class HeadTPDecode:
             not isinstance(layer.impl, FlashAttentionImpl) for layer in layers
         ):
             raise ValueError("head_tp requires the FLASH_ATTN backend")
+        fa_versions = {layer.impl.vllm_flash_attn_version for layer in layers}
+        if len(fa_versions) != 1 or None in fa_versions:
+            raise ValueError("head_tp requires the same FA version across packed layers")
+        fa_options = {"fa_version": fa_versions.pop()}
         policy = options.get("policy_class")
         policy = (resolve_obj_by_qualname(policy) if policy else DecodePolicy)(options)
         dp = get_dp_group()
@@ -114,19 +120,21 @@ class HeadTPDecode:
             )
 
             decode = UniformBatchDecode(
-                *args, per_request_heads=kv_heads // 2, slot_limit=limit
+                *args, per_request_heads=kv_heads // 2, slot_limit=limit, **fa_options
             )
             if layouts:
                 decode.asymmetric_backend = VariableBatchDecode(
-                    *args, per_request_heads=slots, slot_limit=limit
+                    *args, per_request_heads=slots, slot_limit=limit, **fa_options
                 )
                 decode.asymmetric_backend.shards = decode.shards
         elif runner.dp_size > 2:
-            decode = GroupHeadTPDecode(*args, shard_slots=slots)
+            decode = GroupHeadTPDecode(*args, shard_slots=slots, **fa_options)
         else:
-            decode = cls(*args)
+            decode = cls(*args, **fa_options)
             if layouts:
-                decode.asymmetric_backend = GroupHeadTPDecode(*args, shard_slots=slots)
+                decode.asymmetric_backend = GroupHeadTPDecode(
+                    *args, shard_slots=slots, **fa_options
+                )
         if decode.asymmetric_backend is not None:
             decode._bindings = tuple(
                 weakref.ref(target)
@@ -140,7 +148,7 @@ class HeadTPDecode:
             decode.asymmetric_backend.kv_group_id = group_id
         if decode.block != runner.block_tables.block_sizes[group_id]:
             raise ValueError(
-                "head_tp requires matching allocator and kernel block sizes"
+                "head_tp requires the original allocator KV page view"
             )
         for group in groups:
             group.get_metadata_builder(0).head_tp_decode = decode
@@ -162,6 +170,7 @@ class HeadTPDecode:
         cpu_group,
         *,
         shard_slots=None,
+        fa_version=None,
     ):
         self.caches = caches
         self.h, self.block, width = caches[0].shape[1:]
@@ -192,12 +201,40 @@ class HeadTPDecode:
         self.max_len = max_len
         if capacity < 1:
             raise ValueError("head_tp.max_context must be positive")
-        self.fa_version = (
-            3 if torch.cuda.get_device_capability(self.device)[0] == 9 else 2
-        )
+        major = torch.cuda.get_device_capability(self.device)[0]
+        if fa_version is None:
+            from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+
+            fa_version = get_flash_attn_version(
+                head_size=self.d, head_size_v=self.d, supports_fa4_hd256=True
+            )
+        self.fa_version = fa_version
+        if self.fa_version not in (2, 3, 4):
+            raise ValueError("head_tp requires an available FlashAttention version")
+        self.kernel_page_size = self.block
+        self.fa4_explicit_splits = False
+        if self.fa_version == 4 and major == 10:
+            from vllm.vllm_flash_attn.flash_attn_interface import fa4_head_tp_splits
+
+            self.fa4_explicit_splits = fa4_head_tp_splits()
+            if self.d == 256 and not self.fa4_explicit_splits:
+                self.kernel_page_size = FA4_HD256_PAGE_SIZE
+        if self.block % self.kernel_page_size:
+            raise ValueError("attention kernel pages must divide the allocator page")
         # SM90 BF16 non-local, paged FA3 split planning (tile_size_fwd_sm90).
         self.split_block_n = 80 if self.d == 256 else 128
         self.limit = split_limit if self.fa_version == 3 else 1
+        if self.fa4_explicit_splits:
+            from vllm.vllm_flash_attn.cute.config import SWAPAB
+
+            if self.kernel_page_size % SWAPAB.page_multiple == 0:
+                self.split_block_n = SWAPAB.tile_n
+                self.limit = min(split_limit, SWAPAB.max_splits)
+            else:
+                self.fa4_explicit_splits = False
+        self.plan_splits = self.fa_version == 3 or (
+            self.fa4_explicit_splits and self.limit > 1
+        )
         if not 1 <= self.limit <= 128:
             raise ValueError("head_tp.max_splits must be in [1,128]")
         self.policy = policy
@@ -220,6 +257,14 @@ class HeadTPDecode:
         self.table = torch.zeros(
             rows, self.columns, dtype=torch.int32, device=self.device
         )
+        ratio = self.block // self.kernel_page_size
+        self.kernel_table = self.table
+        self.kernel_page_offsets = None
+        if ratio > 1:
+            self.kernel_page_offsets = torch.arange(
+                ratio, dtype=torch.int32, device=self.device
+            )
+            self.kernel_table = self.table.new_zeros((rows, self.columns * ratio))
         self.used = torch.ones(rows, dtype=torch.int32, device=self.device)
         self.splits = torch.ones_like(self.used)
         # Non-causal GQA metadata: Q lengths, optional dynamic splits, and
@@ -419,6 +464,7 @@ class HeadTPDecode:
                 )
                 self.remote_pages.copy_(address[page])
             self._mapping_key = key
+            self.update_kernel_table(b)
             profile.finish("mapping_rebuild", self.rank, rebuild_start)
 
         if rows:
@@ -432,8 +478,7 @@ class HeadTPDecode:
         if peer_q:
             self.offset.fill_(peer_pos % self.block)
         stamp = profile.finish("mapping", self.rank, stamp)
-        if self.fa_version == 2:
-            # FA2 uses its launch split count, not the FA3 per-row vector.
+        if not self.plan_splits:
             self.prepare_decode_metadata(b, return_row=idx)
             profile.finish("decode_metadata", self.rank, stamp)
             return
@@ -489,12 +534,25 @@ class HeadTPDecode:
         self.scheduler_metadata = self.metadata_buffer[: meta.numel()]
         self.scheduler_metadata.copy_(meta)
 
+    def update_kernel_table(self, batch_size):
+        if self.kernel_page_offsets is not None:
+            rows = batch_size * self.h + self.shard_slots
+            expand_head_pages(
+                self.table[:rows],
+                self.kernel_page_offsets,
+                self.max_len,
+                self.kernel_page_size,
+                out=self.kernel_table[:rows],
+            )
+
     def attend_chunk(self, cache, scale, query, address, pos, kv=None):
         from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 
         d, g = self.d, self.q_per_k
         pages = cache.view(-1, self.block, 2 * d)
-        key, value = pages.unsqueeze(2).split(d, dim=-1)
+        key, value = pages.view(-1, self.kernel_page_size, 1, 2 * d).split(
+            d, dim=-1
+        )
 
         nq, heads = query.shape[:2]
         if kv is not None:
@@ -505,19 +563,28 @@ class HeadTPDecode:
             ] = kv
         queries = query.transpose(0, 1).reshape(heads * nq, g, d).contiguous()
         cu = torch.arange(heads + 1, device=self.device, dtype=torch.int32) * nq
+        length = pos + nq
+        page_table = address[: cdiv(length, self.block)].T.contiguous()
+        if self.kernel_page_offsets is not None:
+            page_table = expand_head_pages(
+                page_table, self.kernel_page_offsets, length, self.kernel_page_size
+            )
+        max_seqlen_k = (
+            cdiv(length, self.kernel_page_size) * self.kernel_page_size
+            if self.fa_version == 4 and self.d == 256 and not self.fa4_explicit_splits
+            else length
+        )
         out = flash_attn_varlen_func(
             queries,
             key,
             value,
             max_seqlen_q=nq,
             cu_seqlens_q=cu,
-            max_seqlen_k=pos + nq,
+            max_seqlen_k=max_seqlen_k,
             seqused_k=torch.full(
                 (heads,), pos + nq, device=self.device, dtype=torch.int32
             ),
-            block_table=address[: cdiv(pos + nq, self.block)].T.clone(
-                memory_format=torch.contiguous_format
-            ),
+            block_table=page_table,
             softmax_scale=scale,
             causal=True,
             fa_version=self.fa_version,
@@ -589,21 +656,33 @@ class HeadTPDecode:
         from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 
         n = queries.shape[0]
+        if self.kernel_page_size != self.block:
+            key = key.unflatten(1, (-1, self.kernel_page_size)).flatten(0, 1)
+            value = value.unflatten(1, (-1, self.kernel_page_size)).flatten(0, 1)
+        width = cdiv(self.max_len, self.kernel_page_size)
+        max_seqlen_k = (
+            width * self.kernel_page_size
+            if self.fa_version == 4 and self.d == 256 and not self.fa4_explicit_splits
+            else self.max_len
+        )
         return flash_attn_varlen_func(
             queries,
             key,
             value,
             max_seqlen_q=1,
             cu_seqlens_q=self.cu_q[: n + 1],
-            max_seqlen_k=self.max_len,
+            max_seqlen_k=max_seqlen_k,
             seqused_k=self.used[:n],
-            block_table=self.table[:n],
+            block_table=self.kernel_table[:n, :width],
             softmax_scale=scale,
             causal=False,
             fa_version=self.fa_version,
             num_splits=self.limit,
             scheduler_metadata=self.scheduler_metadata,
             prepared_row_splits=self.fa_version == 3,
+            fa4_split_counts=self.splits[:n]
+            if self.fa4_explicit_splits and self.plan_splits
+            else None,
             out=out,
         )
 

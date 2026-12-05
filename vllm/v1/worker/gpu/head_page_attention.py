@@ -151,8 +151,6 @@ class HeadPageBatch:
 
     def attention(self, q, fa_version):
         original_shape = q.shape
-        if self.head_indexed and q.is_cuda and fa_version != 3:
-            raise ValueError("head-indexed GPU attention needs the patched Hopper FA3")
         if self.expanded:
             q = q.view(-1, q.size(1) // self.heads, q.size(-1))
             if self.reorder:

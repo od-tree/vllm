@@ -78,6 +78,40 @@ boundaries. The hybrid cache planner can increase the requested block size
 to align attention pages with recurrent state. With two KV heads, a single
 request can use TP2; a larger DP world can place other requests on other pairs.
 
+### Blackwell B300 with FA4
+
+Build the fork from source with `VLLM_HEAD_TP_FA4=1` on a CUDA 13
+environment that targets SM103 or its CUDA architecture family. This selects
+the pinned SwapAB FA4 source and applies the research patch. Use
+`--attention-backend FLASH_ATTN --attention-config '{"flash_attn_version":4}'`
+and `VLLM_KV_CACHE_LAYOUT=LBHNC` in the DP2, static TP2, and Head-TP runs.
+Use the same FA4 build for all three. Check the resolved backend and runtime
+kernel in each arm.
+
+The V2 allocator and KV writers use physical LBHNC pages. SwapAB reads
+128-token subtiles directly from those pages, including 1,280-token pages.
+The packed table updates on the existing mapping invalidation boundary.
+On SwapAB, the packed backend
+stages an int32 split vector per rank and step. Each attention layer uses
+that buffer directly. The split cap is bounded by the selected FA4 kernel.
+The stock FA4 build's D256 path requires 128-token kernel pages. The
+standalone packed operator can expand its per-head pages for that path.
+
+Run the two-rank graph and causal chunk check against the actual allocator
+page size. The example uses the 1,280-token Qwen3.5 page observed on Hopper.
+
+```bash
+torchrun --standalone --nproc-per-node=2 benchmarks/kernels/head_tp/check_distributed_decode.py \
+  --model-shape qwen3.5 --block-size 1280 --fa-version 4
+python benchmarks/kernels/head_tp/bench_head_pages.py \
+  --case all --fa-version 4 --head-indexed --output /tmp/fa4-head-pages.json
+```
+
+The rank-3, head-indexed FA4 patch resolves physical single-head pages in
+SwapAB decode and in the standard FA4 BF16 mainloop used for causal prefill.
+The single-head page allocator remains a separate prototype. The serving
+backend's packed cache continues to use its per-head row representation.
+
 With internal DP routing and `admission=load`, V2 can queue the next batch
 while the previous batch is in flight. Both ranks finish the submitted work
 before confirming a packed lease change. The scheduler still considers new

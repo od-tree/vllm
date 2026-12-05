@@ -24,14 +24,18 @@ class SwitchingPolicy(DecodePolicy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-shape", choices=("qwen3", "qwen3.5"), default="qwen3")
+    parser.add_argument("--block-size", type=int, default=256)
+    parser.add_argument("--fa-version", type=int, choices=(2, 3, 4))
     args = parser.parse_args()
+    if args.block_size < 16 or args.block_size % 16:
+        parser.error("--block-size must be a positive multiple of 16")
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl")
     cpu = dist.new_group(backend="gloo")
     device = torch.device("cuda", rank)
     h, g, d = (2, 8, 256) if args.model_shape == "qwen3.5" else (4, 8, 128)
-    rows, block = 2, 256
+    rows, block = 2, args.block_size
     pages_per_request = 18
     table = torch.arange(
         1, 1 + rows * pages_per_request, device=device, dtype=torch.int32
@@ -53,6 +57,7 @@ def main():
         rank,
         dist.group.WORLD,
         cpu,
+        fa_version=args.fa_version,
     )
     oracle = cache.clone()
     # Qwen's projections can have row strides larger than their logical width.
@@ -188,7 +193,12 @@ def main():
         device
     )
     pos = 0
-    for size in (130, 160, 250, 228, 256):
+    sizes = (
+        (130, 160, 250, 228, 256)
+        if block == 256
+        else [min(251, 4 * block - start) for start in range(0, 4 * block, 251)]
+    )
+    for size in sizes:
         scheduled = [DecodeRow("prefill", pos)] if rank == 0 else []
         count = size if rank == 0 else 1
         decode.stage(
@@ -229,7 +239,7 @@ def main():
         cache[packed].view_as(expected), expected, rtol=0, atol=0
     )
     print(
-        f"rank {rank}: 1024 prefill tokens, 2 physical pages, head bytes exact",
+        f"rank {rank}: {4 * block} prefill tokens, 2 physical pages, head bytes exact",
         flush=True,
     )
     # Reorder dense rows without changing the bucket, then remap one head

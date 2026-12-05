@@ -37,7 +37,16 @@ if(VLLM_FLASH_ATTN_SRC_DIR)
   )
 else()
   set(_fa_patch_args)
-  if("$ENV{VLLM_HEAD_TP_FA3}" STREQUAL "1")
+  if("$ENV{VLLM_HEAD_TP_FA4}" STREQUAL "1")
+    if("$ENV{VLLM_HEAD_TP_FA3}" STREQUAL "1")
+      message(FATAL_ERROR "Select only one Head-TP FlashAttention build")
+    endif()
+    set(_fa_patch_args PATCH_COMMAND "${CMAKE_COMMAND}"
+        "-DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/patches/head_tp_fa4.patch"
+        -P "${CMAKE_CURRENT_LIST_DIR}/patches/apply_head_tp_metadata.cmake")
+    set(_fa_repository "https://github.com/od-tree/flash-attention.git")
+    set(_fa_revision "af5422c5c24e2f464d394295c5b2f659f9332217")
+  elseif("$ENV{VLLM_HEAD_TP_FA3}" STREQUAL "1")
     set(_fa_patch_args PATCH_COMMAND "${CMAKE_COMMAND}"
         "-DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/patches/head_tp_per_head_pages.patch"
         -P "${CMAKE_CURRENT_LIST_DIR}/patches/apply_head_tp_metadata.cmake")

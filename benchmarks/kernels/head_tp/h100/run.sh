@@ -28,11 +28,16 @@ start=${4:-10775}
 count=${5:-15}
 model_type=$("$h100_home/vllm-env/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_type"])' "$model/config.json")
 model_args=()
+flash_attn_version=${HEADTP_FLASH_ATTN_VERSION:-3}
+if [[ ! $flash_attn_version =~ ^[34]$ ]]; then
+    echo 'HEADTP_FLASH_ATTN_VERSION must be 3 or 4.' >&2
+    exit 2
+fi
 default_context=491520
 export HEADTP_SERVED_NAME=qwen-2507
 if [[ $model_type == qwen3_5_moe ]]; then
-    if [[ $phase != full || $mode == nano ]]; then
-        echo 'Qwen3.5 GDN state requires real prefill with a vLLM mode.' >&2
+    if [[ $mode == nano || ( $phase == dummy && ${HEADTP_QWEN35_SYNTHETIC_HISTORY:-0} != 1 ) ]]; then
+        echo 'Qwen3.5 dummy prefill requires the hybrid synthetic-history adapter.' >&2
         exit 2
     fi
     model_args+=(--language-model-only)
@@ -46,7 +51,9 @@ output=$(mktemp -d "$PWD/runs/$mode-$phase-$kind-$start-XXXXXX")
 printf 'Results in %s\n' "$output"
 nvidia-smi topo -m > "$output/topology.txt"
 grep -Eq 'NV[0-9]+' "$output/topology.txt"
-"$h100_home/nano-env/bin/python" -c 'import torch; assert torch.cuda.device_count()==2 and all(torch.cuda.can_device_access_peer(i,1-i) for i in range(2))'
+venv=vllm-env
+if [[ $mode == nano ]]; then venv=nano-env; fi
+"$h100_home/$venv/bin/python" -c 'import torch; assert torch.cuda.device_count()==2 and all(torch.cuda.can_device_access_peer(i,1-i) for i in range(2))'
 
 if [[ $mode == nano ]]; then
     export CUDA_HOME=/usr/local/cuda-12.9
@@ -68,6 +75,9 @@ else
     if [[ -n ${HEADTP_MAX_NUM_SEQS:-} ]]; then
         args+=(--max-num-seqs "$HEADTP_MAX_NUM_SEQS")
     fi
+    if [[ ${HEADTP_DP_NCCL:-0} == 1 && $mode != tp ]]; then
+        args+=(--no-disable-nccl-for-dp-synchronization)
+    fi
     dp_size=2
     tp_size=1
     if [[ $mode == tp ]]; then dp_size=1; tp_size=2; fi
@@ -77,10 +87,15 @@ else
         *) echo 'HEADTP_ASYNC_SCHEDULING must be 0 or 1' >&2; exit 2 ;;
     esac
     if [[ $mode == head ]]; then
-        args+=(--additional-config '{"head_tp":{"enabled":true,"admission":"load","tile":"work","max_splits":64}}')
+        default_head_config='{"head_tp":{"enabled":true,"admission":"load","tile":"work","max_splits":64}}'
+        args+=(--additional-config "${HEADTP_ADDITIONAL_CONFIG:-$default_head_config}")
     fi
     if [[ $phase == dummy ]]; then
-        args+=(--kv-transfer-config '{"kv_connector":"DecodeBenchConnector","kv_role":"kv_both","kv_connector_extra_config":{"startup_fill":true,"fill_mean":0.015,"fill_std":0.0}}')
+        if [[ $model_type == qwen3_5_moe ]]; then
+            args+=(--kv-transfer-config '{"kv_connector":"DecodeBenchConnector","kv_role":"kv_both","kv_connector_extra_config":{"qwen35_synthetic_history":true}}')
+        else
+            args+=(--kv-transfer-config '{"kv_connector":"DecodeBenchConnector","kv_role":"kv_both","kv_connector_extra_config":{"startup_fill":true,"fill_mean":0.015,"fill_std":0.0}}')
+        fi
     fi
     if [[ $kind != perf ]]; then
         mkdir -p "$output/trace"
@@ -95,9 +110,10 @@ else
         --max-model-len "$MAX_CONTEXT" \
         --max-num-batched-tokens "${HEADTP_MAX_NUM_BATCHED_TOKENS:-4096}" \
         --gpu-memory-utilization 0.87 --attention-backend FLASH_ATTN \
-        --attention-config '{"flash_attn_version":3}' --block-size 256 --moe-backend deep_gemm \
+        --attention-config "{\"flash_attn_version\":$flash_attn_version}" \
+        --block-size 256 --moe-backend deep_gemm \
         --disable-custom-all-reduce --no-enable-flashinfer-autotune \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
+        --compilation-config "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[${HEADTP_CUDAGRAPH_SIZES:-1,2,4,8}]}" \
         "${args[@]}" >"$output/engine.log" 2>&1 &
     pid=$!
     cleanup() {

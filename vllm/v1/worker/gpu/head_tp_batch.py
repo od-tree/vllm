@@ -158,6 +158,7 @@ class BatchedHeadTPDecode(HeadTPDecode):
             async_tensor_h2d(send, out=self.send_rows)
             async_tensor_h2d(gather, out=self.output_heads[:b])
             self._mapping_key = key
+            self.update_kernel_table(b)
         self.used[:total].zero_()
         dense_used = self.used[:dense].view(b, self.h)
         if rows:
@@ -181,7 +182,7 @@ class BatchedHeadTPDecode(HeadTPDecode):
             self.write_offsets[start : start + n].fill_(pos % self.block)
             self.used[dense + start : dense + start + n].fill_(pos + 1)
             spans.append((dense + start, n, pos + 1))
-        if self.fa_version == 3:
+        if self.plan_splits:
             splits = [1] * total
             if spans:
                 plan = self.policy.splits(

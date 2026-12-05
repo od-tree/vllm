@@ -1,0 +1,20 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -531,8 +531,16 @@
+         heads_divide = num_kv > 0 and num_q % num_kv == 0
+         from vllm.v1.head_tp import decode_options
+ 
+-        self.head_tp_sync_enabled = decode_options(self.vllm_config) is None and (
++        legacy_exchange_would_enable = decode_options(self.vllm_config) is None and (
+             dp_size >= 2 and num_kv >= 2 and full_layers > 0 and heads_divide
++        )
++
++        self.head_tp_sync_enabled = False
++        logger.info(
++            "DP2 retest: legacy Head-TP scheduler exchange off "
++            "(rank=%d, original predicate=%s)",
++            self._head_tp_rank,
++            legacy_exchange_would_enable,
+         )
+ 
+     def attach_head_tp_wire(self, wire: object) -> None:

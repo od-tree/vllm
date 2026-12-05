@@ -4,6 +4,35 @@ import pytest
 from vllm.v1.core.head_page_pool import HeadPagePool
 
 
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_fa4_kernel_pages_alias_allocator_pages(heads):
+    import torch
+
+    from vllm.v1.attention.backends.fa4_paged_kv import expand_head_pages
+
+    block_size, kernel_size = 1280, 128
+    ratio = block_size // kernel_size
+    physical = torch.arange(4 * heads * block_size * 2).view(4, heads, block_size, 2)
+    # Compare the staged and eager head-table conversion to the same bytes.
+    table = torch.tensor([[3 * heads + heads - 1, 1]], dtype=torch.int32)
+    offsets = torch.arange(ratio, dtype=torch.int32)
+    staged = torch.empty((1, 2 * ratio), dtype=torch.int32)
+    expand_head_pages(table, offsets, 1301, kernel_size, out=staged)
+    eager = expand_head_pages(table, offsets, 1301, kernel_size)
+    assert eager.shape == (1, 11)
+    assert torch.equal(eager, staged[:, :11])
+    value = physical.view(-1, block_size, 1, 2)[..., 1:]
+    kernel_value = value.unflatten(1, (ratio, kernel_size)).flatten(0, 1)
+    assert kernel_value.data_ptr() == value.data_ptr()
+    for subpage in range(10):
+        start = subpage * kernel_size
+        assert torch.equal(
+            kernel_value[int(eager[0, subpage]), :, 0, 0],
+            physical[3, -1, start : start + kernel_size, 1],
+        )
+    assert torch.equal(kernel_value[int(eager[0, 10])], value[1, :kernel_size])
+
+
 def test_half_heads_freed_and_reused_without_owner_repacking():
     pool = HeadPagePool(5, 4)
     pool.reserve("original", 4)

@@ -147,6 +147,26 @@ that the recovered stream matches the baseline, that one real preemption
 occurred, and that both packed leases were refilled. Omit the two probe
 flags for throughput measurements.
 
+### Replaying on B300
+
+Use the SM103 research build from the
+[Head-TP feature guide](../../../../docs/features/head_tp_decode.md). Put
+the SM103 vLLM environment at `HEADTP_HOME/vllm-env` and select
+`HEADTP_FLASH_ATTN_VERSION=4`. `HEADTP_CUDAGRAPH_SIZES` accepts the comma-separated
+capture sizes. `HEADTP_ADDITIONAL_CONFIG` can specify the Head-TP policy and
+split cap for an ablation.
+
+For Qwen3.5 dummy prefill, install the adapter in the disposable checkout and
+set `HEADTP_QWEN35_SYNTHETIC_HISTORY=1`. Stage the 4× YaRN text configuration
+in the model directory and set `MAX_CONTEXT=1010000` for the untruncated
+workload. Run the small cross-page and forced-preemption checks first.
+
+To reproduce the V2 DP synchronization setup used in the high-load Hopper
+experiments, apply `patches/v2-dp-nccl.patch` to the DP2 and Head-TP checkouts
+and set `HEADTP_DP_NCCL=1`. Apply `patches/disable-legacy-exchange.patch`
+to the native DP2 comparison checkout. Record the physical page size,
+kernel page size, replay coverage, and any fallback on each run.
+
 ## Download breakdown of instance 63068307
 
 These are package download figures from the job logs, converted to decimal GB.

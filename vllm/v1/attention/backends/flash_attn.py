@@ -362,6 +362,12 @@ class FlashAttentionBackend(AttentionBackend):
         if block_size := cls._get_sm90_fa4_fp8_kv_block_size(kv_cache_spec):
             return [block_size]
         if block_size := cls._get_fa4_hd256_block_size(kv_cache_spec):
+            from vllm.vllm_flash_attn.flash_attn_interface import fa4_head_tp_splits
+
+            if fa4_head_tp_splits():
+                # SwapAB loads 128-token subtiles from a larger physical page.
+                # Standard FA4 handles the same pages via its paged loader.
+                return [MultipleOf(block_size)]
             # Sliding-window specs select the smallest advertised size.
             return [block_size]
         return [MultipleOf(16)]
@@ -1114,6 +1120,14 @@ class FlashAttentionImpl(AttentionImpl):
         self.fa4_hd256 = self.vllm_flash_attn_version == 4 and uses_fa4_hd256_kernel(
             head_size
         )
+        self.fa4_swapab = False
+        if (
+            self.vllm_flash_attn_version == 4
+            and current_platform.is_device_capability_family(100)
+        ):
+            from vllm.vllm_flash_attn.flash_attn_interface import fa4_head_tp_splits
+
+            self.fa4_swapab = fa4_head_tp_splits()
         if self.fa4_hd256 and not uses_kv_cache and sliding_window is not None:
             # The hd256 kernel requires seqused_k for local attention.
             logger.warning_once(
@@ -1411,7 +1425,9 @@ class FlashAttentionImpl(AttentionImpl):
                 causal = not has_window
 
             num_splits = attn_metadata.max_num_splits
-            if self.fa4_hd256:
+            if self.fa4_hd256 and self.fa4_swapab:
+                num_splits = 0 if max_seqlen_q == 1 else 1
+            elif self.fa4_hd256:
                 # hd256 requires page-aligned lengths, exact-width block
                 # tables, and no SplitKV.
                 num_pages = cdiv(max_seqlen_k, FA4_HD256_PAGE_SIZE)

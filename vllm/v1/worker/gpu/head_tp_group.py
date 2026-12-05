@@ -171,6 +171,7 @@ class GroupHeadTPDecode(HeadTPDecode):
                 )
                 self.live_heads[:heads].fill_(True)
             self._mapping_key = key
+            self.update_kernel_table(b)
         used = self.used[:dense_rows].view(b, self.h)
         used.zero_()
         if rows:
@@ -182,7 +183,7 @@ class GroupHeadTPDecode(HeadTPDecode):
             self.offset.fill_(pos % self.block)
             self.used[dense_rows : dense_rows + heads].fill_(pos + 1)
 
-        if self.fa_version == 3:
+        if self.plan_splits:
             lengths = [r.position + 1 for r in rows] + [max(pos + 1, 1)]
             active = [self.h if i != idx else 0 for i in range(len(rows))] + [
                 heads if n else 0

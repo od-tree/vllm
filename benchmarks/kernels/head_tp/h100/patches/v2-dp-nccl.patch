@@ -1,0 +1,40 @@
+--- a/vllm/v1/worker/gpu/dp_utils.py
++++ b/vllm/v1/worker/gpu/dp_utils.py
+@@ -11,12 +11,17 @@
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.config.fault_tolerance import ft_tp_barrier_required
+ from vllm.distributed.parallel_state import get_dp_group, get_tp_group
++from vllm.logger import init_logger
++from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+ from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+ from vllm.v1.worker.gpu.cudagraph_utils import (
+     BatchExecutionDescriptor,
+     CudaGraphManager,
+ )
+ from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
++
++
++logger = init_logger(__name__)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -95,6 +100,19 @@
+         ).flatten()
+     if should_skip_dp_coordination():
+         tensor[:] = tensor[:, dp_rank, None].clone()
++    elif (
++        parallel_config is not None
++        and parallel_config.disable_nccl_for_dp_synchronization is False
++    ):
++        dp_group = get_dp_group()
++        backend = dist.get_backend(dp_group.device_group)
++        if backend != "nccl":
++            raise RuntimeError(f"Expected NCCL for GPU DP synchronization, got {backend}")
++        with gpu_sync_allowed():
++            device_votes = tensor.to(dp_group.device)
++            dist.all_reduce(device_votes, group=dp_group.device_group)
++            tensor = device_votes.cpu()
++        logger.info_once("V2 DP padding and graph coordination used NCCL on rank %d", dp_rank)
+     else:
+         get_dp_group().cpu_all_reduce_(tensor)
+ 

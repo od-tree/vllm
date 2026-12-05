@@ -73,7 +73,7 @@ def expected(q, histories, counts):
     return torch.cat(outs)
 
 
-def run(case, specs, device, seed, repeats, compare_head_indexed=False):
+def run(case, specs, device, seed, repeats, compare_head_indexed=False, fa_version=None):
     lengths, counts = map(list, zip(*specs))
     rng = torch.Generator().manual_seed(seed)
     histories = [
@@ -90,7 +90,7 @@ def run(case, specs, device, seed, repeats, compare_head_indexed=False):
     blocks = [(n + B - 1) // B for n in lengths]
     total = sum(blocks)
     ids = [str(i) for i in range(len(lengths))]
-    fa = (
+    fa = fa_version or (
         3
         if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
         else 2
@@ -98,8 +98,8 @@ def run(case, specs, device, seed, repeats, compare_head_indexed=False):
     results = {}
     modes = ["native", "aligned", "fragmented"]
     if compare_head_indexed:
-        if device.type == "cuda" and fa != 3:
-            raise ValueError("head-indexed CUDA comparison requires Hopper FA3")
+        if device.type == "cuda" and fa not in (3, 4):
+            raise ValueError("head-indexed CUDA comparison requires patched FA3 or FA4")
         modes.extend(["aligned_indexed", "fragmented_indexed"])
     for mode in modes:
         cache = torch.full(
@@ -213,8 +213,9 @@ def main():
     ap.add_argument(
         "--head-indexed",
         action="store_true",
-        help="Also test rank-3 page tables (patched FA3 on Hopper)",
+        help="Also test rank-3 page tables (patched FA3 or FA4)",
     )
+    ap.add_argument("--fa-version", type=int, choices=(2, 3, 4))
     ap.add_argument("--case", choices=[*CASES, "all"], default="all")
     ap.add_argument(
         "--decode-length",
@@ -239,7 +240,15 @@ def main():
             if args.decode_length and name in ("mixed", "decode"):
                 specs = [(args.decode_length, 1), *specs[1:]]
             records.append(
-                run(name, specs, device, args.seed, args.replays, args.head_indexed)
+                run(
+                    name,
+                    specs,
+                    device,
+                    args.seed,
+                    args.replays,
+                    args.head_indexed,
+                    args.fa_version,
+                )
             )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

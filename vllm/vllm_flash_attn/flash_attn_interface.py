@@ -49,6 +49,14 @@ except (ImportError, ModuleNotFoundError) as e:
 DEFAULT_FA_VERSION = 2
 
 
+def fa4_head_tp_splits() -> bool:
+    if not FA4_AVAILABLE:
+        return False
+    from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+
+    return getattr(_flash_attn_fwd, "supports_head_tp_splits", False)
+
+
 def _is_fa2_supported() -> tuple[bool, str | None]:
     if not FA2_AVAILABLE:
         return False, f"FA2 is unavailable due to: {FA2_UNAVAILABLE_REASON}"
@@ -220,6 +228,7 @@ def flash_attn_varlen_func(
     gather_kv_valid_length=None,
     row_split_counts: "torch.Tensor | None" = None,
     prepared_row_splits: bool = False,
+    fa4_split_counts: "torch.Tensor | None" = None,
 ):
     """dropout_p should be set to 0.0 during evaluation
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
@@ -308,6 +317,8 @@ def flash_attn_varlen_func(
         prepared_row_splits: True for scheduler_metadata built from explicit
             row_split_counts with the same shape and num_splits. Enables the
             prepared dynamic-split layout also for batches above 992 rows.
+        fa4_split_counts: Optional graph-staged counts for the research
+            SM100/SM103 SwapAB kernel. The caller bounds them by num_splits.
 
     Return:
         out: (total, nheads, headdim).
@@ -316,8 +327,9 @@ def flash_attn_varlen_func(
             QK^T * scaling (e.g., log of the softmax normalization factor).
 
     """
-    if block_table is not None and block_table.ndim == 3 and fa_version != 3:
-        raise ValueError("head-indexed block_table requires the Hopper FA3 extension")
+    if block_table is not None and block_table.ndim == 3:
+        if fa_version != 3 and (fa_version != 4 or not fa4_head_tp_splits()):
+            raise ValueError("head-indexed block tables require a Head-TP FA build")
     assert cu_seqlens_k is not None or seqused_k is not None, (
         "cu_seqlens_k or seqused_k must be provided"
     )
@@ -339,6 +351,8 @@ def flash_attn_varlen_func(
         raise ValueError("prepared_row_splits requires FA3 metadata prepared with explicit row splits")
     if row_split_counts is not None and fa_version != 3:
         raise ValueError("row_split_counts requires FA3")
+    if fa4_split_counts is not None and (fa_version != 4 or not fa4_head_tp_splits()):
+        raise ValueError("fa4_split_counts requires the B300 research FA4 build")
 
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
@@ -482,7 +496,7 @@ def flash_attn_varlen_func(
             and torch.cuda.get_device_capability()[0] == 9
         )
 
-        out, softmax_lse, _, _ = _flash_attn_fwd(
+        result = _flash_attn_fwd(
             q,
             k,
             v,
@@ -514,7 +528,13 @@ def flash_attn_varlen_func(
             v_descale=v_descale,
             output_scale=output_scale,
             fp8_kv_dequant=fa4_fp8_kv_dequant,
+            **(
+                {"head_tp_split_counts": fa4_split_counts}
+                if fa4_split_counts is not None
+                else {}
+            ),
         )
+        out, softmax_lse = result[:2]
     else:
         raise ValueError(f"Unsupported FA version: {fa_version}")
     return (out, softmax_lse) if return_softmax_lse else out

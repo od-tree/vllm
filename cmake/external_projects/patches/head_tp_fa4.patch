@@ -1,0 +1,262 @@
+diff --git a/flash_attn/cute/interface.py b/flash_attn/cute/interface.py
+--- a/flash_attn/cute/interface.py
++++ b/flash_attn/cute/interface.py
+@@ -597,6 +597,7 @@
+     gather_bwd_recompute_p: bool = False,
+     *,
+     config: FwdConfig | MlaFwdConfig | None = None,
++    head_tp_split_counts: Optional[torch.Tensor] = None,
+ ) -> Tuple[
+     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
+ ]:
+@@ -653,26 +654,30 @@
+         batch_size = cu_seqlens_q.shape[0] - 1
+         seqlen_q = None
+         total_q = q_shape[0]
++    head_indexed = page_table is not None and page_table.ndim == 3
+     if page_table is not None:
+         assert cu_seqlens_k is None, "page_table is not supported with cu_seqlens_k"
+         assert page_table.dtype == torch.int32, "page_table must be int32"
+         assert page_table.stride(-1) == 1, "page_table must be contiguous in the last dimension"
+-        max_num_pages_per_seq = page_table.shape[1]
+-        assert page_table.shape == (batch_size, max_num_pages_per_seq)
++        assert page_table.ndim in (2, 3) and page_table.shape[0] == batch_size
++        if head_indexed:
++            assert page_table.shape[1] > 0 and v.shape[-2] == 1
++            assert k is not None and k.shape[-2] == 1
+         num_pages, page_size = v.shape[:2]
+         seqlen_k = num_pages * page_size
+     else:
+         num_pages, page_size = None, None
+         seqlen_k = v.shape[-3]
+-    num_head_kv = v.shape[-2]
++    stored_heads = v.shape[-2]
++    num_head_kv = page_table.shape[1] if head_indexed else stored_heads
+     head_dim_v = v.shape[-1]
+     if cu_seqlens_k is None:
+         if page_table is None:
+             assert k is None or k.shape == (batch_size, seqlen_k, num_head_kv, head_dim)
+             assert v.shape == (batch_size, seqlen_k, num_head_kv, head_dim_v)
+         else:
+-            assert k is None or k.shape == (num_pages, page_size, num_head_kv, head_dim)
+-            assert v.shape == (num_pages, page_size, num_head_kv, head_dim_v)
++            assert k is None or k.shape == (num_pages, page_size, stored_heads, head_dim)
++            assert v.shape == (num_pages, page_size, stored_heads, head_dim_v)
+     else:
+         assert k is None or k.shape == (seqlen_k, num_head_kv, head_dim)
+         assert v.shape == (seqlen_k, num_head_kv, head_dim_v)
+@@ -910,7 +915,7 @@
+     total_k = math.prod(v.shape[:-2])  # K/V tokens stored: dense b*s, varlen total, paged pool
+     q_capacity = seqlen_q if cu_seqlens_q is None else total_q
+     # A paged sequence is bounded by its page-table row, not the shared KV pool.
+-    k_capacity = page_table.shape[1] * page_size if page_table is not None else seqlen_k
++    k_capacity = page_table.shape[-1] * page_size if page_table is not None else seqlen_k
+     if max_seqlen_q is None:
+         max_seqlen_q = q_capacity
+     if max_seqlen_k is None:
+@@ -987,7 +992,28 @@
+     mla_1cta = mla_kernel in ("1cta", "1cta_kb64")
+     mla_1cta_kb64 = mla_kernel == "1cta_kb64"
+     use_swapab = mla_kernel is None and config.use_swapab
+-    prepare_split_metadata = mla_kernel is None and needs_split_metadata(config, inputs)
++    if head_indexed and (
++        arch not in (100, 103)
++        or qv is not None
++        or q_dtype != torch.bfloat16
++        or block_sparse_tensors is not None
++        or aux_tensors
++        or aux_scalars
++        or is_fp8
++    ):
++        raise ValueError("head-indexed FA4 pages require dense BF16 GQA on SM100/SM103")
++    if head_tp_split_counts is not None:
++        if not use_swapab or num_splits < 2 or scheduler_metadata is not None:
++            raise ValueError("explicit FA4 split counts require a SplitKV SwapAB launch")
++        _validate_tensor(
++            head_tp_split_counts, "head_tp_split_counts", (batch_size,), torch.int32, device
++        )
++        if not head_tp_split_counts.is_contiguous():
++            raise ValueError("head_tp_split_counts must be contiguous")
++    prepare_split_metadata = (
++        mla_kernel is None and head_tp_split_counts is None
++        and needs_split_metadata(config, inputs)
++    )
+ 
+     if fp8_kv_dequant:
+         if not config.intra_wg_overlap or not config.mma_pv_is_rs:
+@@ -1255,6 +1281,8 @@
+         virtual_batch_idx = None
+         num_nheads_in_l2 = None
+         tile_count_semaphore = None
++    if head_tp_split_counts is not None:
++        num_splits_dynamic = head_tp_split_counts
+     if use_swapab:
+         # SwapAB's tile scheduler and the combine take only the split counts.
+         num_m_blocks = virtual_batch_idx = num_nheads_in_l2 = tile_count_semaphore = None
+@@ -1376,6 +1404,7 @@
+         seqused_k is None,
+         dynamic_causal is not None,
+         page_table is not None,
++        head_indexed,
+         window_size_left is not None,
+         window_size_right is not None,
+         (
+@@ -1443,7 +1472,7 @@
+             )
+         ]
+         page_table_tensor = (
+-            to_cute_tensor(page_table, assumed_align=4, leading_dim=1)
++            to_cute_tensor(page_table, assumed_align=4, leading_dim=page_table.ndim - 1)
+             if page_table is not None
+             else None
+         )
+@@ -1982,6 +2011,7 @@
+ 
+ 
+ _flash_attn_fwd.compile_cache = get_jit_cache("fwd")
++_flash_attn_fwd.supports_head_tp_splits = True
+ 
+ 
+ def make_fake_bwd_tensors(dtype, has_gqa, varlen_q, varlen_k, nheads_major=False):
+diff --git a/flash_attn/cute/flash_fwd_decode_sm100.py b/flash_attn/cute/flash_fwd_decode_sm100.py
+--- a/flash_attn/cute/flash_fwd_decode_sm100.py
++++ b/flash_attn/cute/flash_fwd_decode_sm100.py
+@@ -132,15 +132,21 @@
+     """
+     block, bh = unit, bh_idx
+     if const_expr(mPageTable is not None):
+-        block, bh = Int32(0), num_pages * num_heads_kv + bh_idx % num_heads_kv
++        logical_head = bh_idx % num_heads_kv
++        batch_idx = bh_idx // num_heads_kv
++        if const_expr(len(mPageTable.shape) == 3):
++            page_row = mPageTable[batch_idx, logical_head, None]
++            stored_heads, physical_head = 1, Int32(0)
++        else:
++            page_row = mPageTable[batch_idx, None]
++            stored_heads, physical_head = num_heads_kv, logical_head
++        block, bh = Int32(0), num_pages * stored_heads + physical_head
+         if unit * unit_tokens < seqlen_k:
+-            page, offset = resolve_paged_token(
+-                mPageTable[bh_idx // num_heads_kv, None], unit * unit_tokens, page_size
+-            )
++            page, offset = resolve_paged_token(page_row, unit * unit_tokens, page_size)
+             page = cute.arch.make_warp_uniform(page)
+             offset = cute.arch.make_warp_uniform(offset)
+             block = offset // unit_tokens
+-            bh = page * num_heads_kv + bh_idx % num_heads_kv
++            bh = page * stored_heads + physical_head
+     return block, bh
+ 
+ 
+@@ -1729,7 +1735,9 @@
+         batch = mCuSeqlensQ.shape[0] - 1 if const_expr(self.is_varlen_q) else mQ.shape[0]
+         num_heads_kv, seqlen_k = mK.shape[2], mK.shape[1]
+         if const_expr(mPageTable is not None):
+-            seqlen_k = mPageTable.shape[1] * mK.shape[1]
++            seqlen_k = mPageTable.shape[-1] * mK.shape[1]
++            if const_expr(len(mPageTable.shape) == 3):
++                num_heads_kv = mPageTable.shape[1]
+         # The core takes Q as (rows, h, d), O as (ns, rows, h, d) and LSE as (ns, rows, h), where
+         # rows are sequences, or tokens with varlen Q. A missing split mode (one split, or the
+         # dense seqlen_q mode of extent 1, host-checked) becomes a split mode of extent 1.
+diff --git a/flash_attn/cute/flash_fwd_sm100.py b/flash_attn/cute/flash_fwd_sm100.py
+--- a/flash_attn/cute/flash_fwd_sm100.py
++++ b/flash_attn/cute/flash_fwd_sm100.py
+@@ -576,7 +576,11 @@
+             )
+ 
+         if const_expr(self.pack_gqa):
+-            nheads_kv = mK.shape[2]
++            nheads_kv = (
++                mPageTable.shape[1]
++                if const_expr(mPageTable is not None and len(mPageTable.shape) == 3)
++                else mK.shape[2]
++            )
+             mQ = pack_gqa_layout(mQ, self.qhead_per_kvhead, nheads_kv, head_idx=2)
+             mO = pack_gqa_layout(mO, self.qhead_per_kvhead, nheads_kv, head_idx=2)
+             if const_expr(mLSE is not None):
+@@ -695,7 +699,7 @@
+             num_splits,
+             cute.size(mK.shape[0])
+             if const_expr(mPageTable is None)
+-            else mK.shape[0] * mPageTable.shape[1],
++            else mK.shape[0] * mPageTable.shape[-1],
+             mQ.shape[1],
+             mV.shape[0],  # Note that this is different from Sm90 since we transpose mV in Sm100
+             total_q=cute.size(mQ.shape[0])
+@@ -1174,7 +1178,7 @@
+             seqlen_q_static=mQ.shape[0] if const_expr(not self.pack_gqa) else mQ.shape[0][1],
+             seqlen_k_static=mK.shape[0]
+             if const_expr(mPageTable is None)
+-            else mK.shape[0] * mPageTable.shape[1],
++            else mK.shape[0] * mPageTable.shape[-1],
+             mCuSeqlensQ=mCuSeqlensQ,
+             mCuSeqlensK=mCuSeqlensK,
+             mSeqUsedQ=mSeqUsedQ,
+@@ -1551,7 +1555,13 @@
+                 gV = cute.local_tile(mV_cur, cute.select(self.mma_tiler_pv, mode=[1, 2]), (0, None))
+             else:
+                 # Need to keep batch coord None since we'll index into it with page idx
+-                mK_cur, mV_cur = [t[None, None, head_idx_kv, None] for t in (mK, mV)]
++                if const_expr(len(mPageTable.shape) == 3):
++                    paged_row = mPageTable[batch_idx, head_idx_kv, None]
++                    physical_head = Int32(0)
++                else:
++                    paged_row = mPageTable[batch_idx, None]
++                    physical_head = head_idx_kv
++                mK_cur, mV_cur = [t[None, None, physical_head, None] for t in (mK, mV)]
+                 gK = cute.local_tile(
+                     mK_cur, cute.select(self.mma_tiler_qk, mode=[1, 2]), (None, 0, None)
+                 )
+@@ -1657,7 +1667,7 @@
+                     n_block_first = n_block_max - 1 if n_block_max > 0 else 0
+                     page_idx = (
+                         resolve_paged_token(
+-                            mPageTable[batch_idx, None], n_block_first * self.n_block_size, self.n_block_size
++                            paged_row, n_block_first * self.n_block_size, self.n_block_size
+                         )[0]
+                         if const_expr(mPageTable is not None and self.use_tma_KV)
+                         else None
+@@ -1685,7 +1695,7 @@
+                         n_block = n_block_max - 2 - i
+                         page_idx = (
+                             resolve_paged_token(
+-                                mPageTable[batch_idx, None], n_block * self.n_block_size, self.n_block_size
++                                paged_row, n_block * self.n_block_size, self.n_block_size
+                             )[0]
+                             if const_expr(mPageTable is not None and self.use_tma_KV)
+                             else None
+@@ -1700,7 +1710,7 @@
+                                 # V lags K by one block to match the MMA order QK(i+1) -> PV(i)
+                                 page_idx_v = (
+                                     resolve_paged_token(
+-                                        mPageTable[batch_idx, None], (n_block + 1) * self.n_block_size, self.n_block_size
++                                        paged_row, (n_block + 1) * self.n_block_size, self.n_block_size
+                                     )[0]
+                                     if const_expr(mPageTable is not None and self.use_tma_KV)
+                                     else None
+@@ -1713,7 +1723,7 @@
+                         if issue_kv_for_this_warp:
+                             page_idx_v = (
+                                 resolve_paged_token(
+-                                    mPageTable[batch_idx, None], n_block_min * self.n_block_size, self.n_block_size
++                                    paged_row, n_block_min * self.n_block_size, self.n_block_size
+                                 )[0]
+                                 if const_expr(mPageTable is not None and self.use_tma_KV)
+                                 else None
+diff --git a/flash_attn/cute/paged_kv.py b/flash_attn/cute/paged_kv.py
+--- a/flash_attn/cute/paged_kv.py
++++ b/flash_attn/cute/paged_kv.py
+@@ -119,7 +119,11 @@
+         tPrPage = cute.make_rmem_tensor((page_entry_per_thread,), Int32)
+         tPrPageOffset = cute.make_rmem_tensor((page_entry_per_thread,), Int32)
+ 
+-        mPageTable = mPageTable[bidb, None]
++        if const_expr(len(mPageTable.shape) == 3):
++            mPageTable = mPageTable[bidb, bidh, None]
++            bidh = Int32(0)
++        else:
++            mPageTable = mPageTable[bidb, None]
+         mK_paged = mK_paged[None, None, bidh, None]
+         mV_paged = mV_paged[None, None, bidh, None]
+ 
