@@ -215,6 +215,7 @@ class EngineCoreRequest(
     head_tp_helper_rank: int | None = None
     head_tp_members: tuple[int, ...] = ()
     head_tp_ticket: int = 0
+    head_tp_head_counts: tuple[int, ...] = ()
 
     @property
     def params(self) -> SamplingParams | PoolingParams:

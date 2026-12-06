@@ -85,6 +85,7 @@ class Request:
         head_tp_proposed: bool = False,
         head_tp_members: tuple[int, ...] = (),
         head_tp_ticket: int = 0,
+        head_tp_head_counts: tuple[int, ...] = (),
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -208,6 +209,7 @@ class Request:
         self.head_tp_proposed = head_tp_proposed
         self.head_tp_members = head_tp_members
         self.head_tp_ticket = head_tp_ticket
+        self.head_tp_head_counts = head_tp_head_counts
 
         # Block-aligned token position of a proven shared prefix worth pinning
         # in the (sparse) prefix cache; 0 means none. Set at admission for
@@ -293,6 +295,7 @@ class Request:
             head_tp_proposed=request.head_tp_helper_rank is not None,
             head_tp_members=request.head_tp_members,
             head_tp_ticket=request.head_tp_ticket,
+            head_tp_head_counts=request.head_tp_head_counts,
         )
 
     def append_output_token_ids(

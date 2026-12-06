@@ -203,7 +203,14 @@ class LoadAdmission:
             )
             if len(eligible) < width or (pinned is not None and pinned not in eligible):
                 continue
-            if pinned is None:
+            if pinned is None and width == 1:
+                peak = max(loads)
+                owner = min(
+                    eligible,
+                    key=lambda r: (max(peak, loads[r] + length), order[r]),
+                )
+                group = [owner]
+            elif pinned is None:
                 group = eligible[:width]
                 owner = min(group, key=order.__getitem__)
             else:
@@ -471,3 +478,72 @@ class JointRouter:
                 for rank in members:
                     occupancy[rank] += 1
         return loads, [n < self.max_packed_requests for n in occupancy], free
+
+    def place_request(
+        self,
+        policy: LoadAdmission,
+        length: int,
+        widths: tuple[int, ...],
+        *,
+        pinned: int | None,
+        owner_order: Sequence[int],
+        layouts: tuple[tuple[int, ...], ...],
+        forced: tuple[int, ...],
+        token_budget: int,
+        block_size: int,
+        required: bool,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Choose the owner and layout from the same placement snapshot."""
+        loads, available, free = self.view()
+        capacity = [work.capacity for work in self.snapshots]
+        members, counts = policy.head_placement(
+            loads,
+            length,
+            widths,
+            layouts=layouts,
+            forced=forced,
+            pinned=pinned,
+            owner_order=owner_order,
+            available=available,
+            free_pages=free,
+            capacity=capacity,
+            token_budget=token_budget,
+            block_size=block_size,
+            required=required,
+        )
+        if members:
+            return members, counts
+        if pinned is not None or policy.routing not in ("joint", "shadow"):
+            return (pinned if pinned is not None else owner_order[0],), ()
+
+        # If all options are temporarily blocked, prefer an owner that can
+        # eventually serve the whole request without a lease.
+        local_pages = (token_budget + block_size - 1) // block_size
+        if not required and 1 in widths:
+            local = [
+                r for r in owner_order if capacity[r] < 0 or capacity[r] >= local_pages
+            ]
+            if local:
+                owner = min(
+                    local, key=lambda r: (max(0, local_pages - free[r]), loads[r])
+                )
+                return (owner,), ()
+
+        # A forced or capacity-mandated split can wait at a viable owner.
+        # No helper is tentatively charged until there is an executable plan.
+        members, _ = policy.head_placement(
+            loads,
+            length,
+            tuple(w for w in widths if w > 1),
+            layouts=layouts,
+            forced=forced,
+            pinned=None,
+            owner_order=owner_order,
+            available=[True] * len(loads),
+            free_pages=[float("inf")] * len(loads),
+            capacity=capacity,
+            token_budget=token_budget,
+            block_size=block_size,
+            required=True,
+        )
+        return (members[0] if members else owner_order[0],), ()

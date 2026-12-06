@@ -268,12 +268,18 @@ The `head_tp.admission` option controls placement:
 | `load` (multi-rank default) | Score an arriving prompt for head splitting. Internal serving proposes collaboration in the frontend and confirms members and page reservations at the engines. |
 
 Internal load admission defaults to `head_tp.routing="joint"`. At each new
-request arrival the frontend evaluates local execution and all feasible head
-widths. The estimated critical load is the largest rank demand after placing
-the request, plus the configured width penalty. At fixed width, it picks the
-lightest feasible ranks; native queue pressure and rotating tie order select
-the owner within that group. An explicit DP rank or existing streaming session
-keeps its owner. Ordinary local work can run on a rank helping a packed lease.
+request arrival the frontend chooses the owner and layout together, before
+sending the request to an engine. It evaluates local execution on all eligible
+ranks, the configured widths, and any enabled unequal layouts. The estimated
+critical load is the largest rank demand after placement plus the configured
+width penalty. At a fixed uniform width, the lightest feasible ranks form the
+group and native queue ordering selects its owner. Equal local costs also use
+native queue ordering. An explicit DP rank or existing streaming session keeps
+its owner. Ordinary local work can run on a rank helping a packed lease.
+
+If the frontend cannot execute any candidate immediately, an unpinned request
+that can eventually fit locally waits at an owner with the smallest KV page
+shortfall. A required split can wait at an owner with a compatible group.
 
 Load reports separate ordinary requests from the owner's packed lease. A
 request of projected context L contributes L/W to each of W members. This is
@@ -281,10 +287,11 @@ a forecast for decode (including the prompt of an admitted prefill). Free
 pages and the declared output budget are used separately for capacity checks.
 Each frontend provisionally charges its new requests until an owner report
 includes the corresponding (client, ticket), or the request finishes. Reports
-are revisioned per owner. Concurrent frontends can see different reports;
-engines revalidate at the existing wave boundary and can choose different
-helpers while retaining the owner and respecting required widths. No new
-collective is added to a steady decode step.
+are revisioned per owner. At the existing wave boundary, the engines confirm
+the proposed members and head counts if the required slots and pages are still
+available. If concurrent arrivals changed feasibility, the engines can choose
+different helpers while retaining the owner and respecting required widths.
+No new collective is added to a steady decode step.
 
 `routing="owner_first"` keeps the native owner policy and scores local
 execution, the enabled widths, and any enabled unequal layouts for each new
@@ -302,7 +309,7 @@ piggybacks an admission/release flag on its existing global DP wave sync
 (step one and every `dp_sync_interval` steps). On an event each rank supplies
 offers up to its packed request limit and its current free page count.
 All ranks confirm the same placements and incrementally charge each accepted
-lease's demand and pages before scoring the next offer. They reserve each
+lease's demand and pages before checking the next offer. They reserve each
 packed page budget before executing the first prompt chunk. Optional rejected offers
 resume locally; capacity-mandated ones wait. This avoids a separate per-step
 placement collective. A proposal arriving between sync points may wait for

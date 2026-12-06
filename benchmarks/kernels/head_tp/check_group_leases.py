@@ -199,6 +199,36 @@ def main():
             scheduler.requests.clear()
         coordinator.confirm_offers()
         assert pool.get_num_free_blocks() == initial_free
+
+    # An executable frontend plan survives a different engine load snapshot.
+    # If its helper runs out of pages, a forced request can use another helper.
+    if rank == 3:
+        scheduler.running.append(
+            Request("dense", [1] * 1020, SamplingParams(max_tokens=8), None)
+        )
+    for blocked_helper in (False, True):
+        held = pool.get_new_blocks(initial_free) if blocked_helper and rank == 3 else []
+        if rank == 0:
+            params = SamplingParams(max_tokens=8, extra_args={"head_tp_heads": [1, 3]})
+            scheduler.requests["planned"] = Request(
+                "planned",
+                [1] * 1020,
+                params,
+                None,
+                head_tp_proposed=True,
+                head_tp_members=(0, 3),
+                head_tp_head_counts=(1, 3),
+            )
+            manager.head_tp_offers["planned"] = None
+        coordinator.confirm_offers()
+        lease = coordinator.leases[0]
+        assert lease.members == (0, 1 if blocked_helper else 3)
+        assert lease.head_counts == (1, 3) and lease.member_pages == (2, 4)
+        if rank == 0:
+            scheduler.requests.clear()
+        coordinator.confirm_offers()
+        pool.free_blocks(held)
+        assert pool.get_num_free_blocks() == initial_free
     dist.destroy_process_group()
 
 

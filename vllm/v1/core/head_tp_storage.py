@@ -261,6 +261,7 @@ class PackedKVCoordinator:
                 tuple((req.sampling_params.extra_args or {}).get("head_tp_heads", ()))
                 if req.sampling_params
                 else (),
+                req.head_tp_head_counts,
             )
             candidates.append(candidate)
         candidates.sort(key=lambda c: (not c[2], -c[3]))
@@ -327,6 +328,7 @@ class PackedKVCoordinator:
             width,
             preferred,
             forced,
+            proposed_counts,
         ) in sorted(offers, key=lambda item: (not item[1][2], -item[1][3], item[0])):
             if owner == self.rank and not required:
                 pending.pop(req_id, None)
@@ -355,7 +357,19 @@ class PackedKVCoordinator:
                 for r in lease.members:
                     occupancy[r] += 1
             occupied = {r for r, n in enumerate(occupancy) if n >= self.slot_limit}
-            if use_layout_planner:
+            members = ()
+            if self.cost_model.routing == "joint" and len(preferred) > 1:
+                # The frontend already compared this layout against local
+                # execution on every eligible owner. Only recheck resources.
+                proposed_pages = shard_pages(
+                    bound, self.block, proposed_counts or (1,) * len(preferred)
+                )
+                if all(
+                    r not in occupied and free[r] >= n
+                    for r, n in zip(preferred, proposed_pages, strict=True)
+                ):
+                    members, counts = tuple(preferred), tuple(proposed_counts)
+            if not members and use_layout_planner:
                 # The two-rank executor can carry reciprocal mandatory leases.
                 reciprocal = (
                     required
@@ -390,7 +404,7 @@ class PackedKVCoordinator:
                     if not required:
                         loads[owner] += length
                     continue
-            elif self.world_size == 2 and self.slot_limit == 1:
+            elif not members and self.world_size == 2 and self.slot_limit == 1:
                 members = (owner, 1 - owner)
                 if any(lease.head_counts for lease in self.leases):
                     continue
@@ -398,7 +412,7 @@ class PackedKVCoordinator:
                     lease.request is not None for lease in self.leases
                 ):
                     continue
-            else:
+            elif not members:
                 members = self.cost_model.select_group(
                     loads,
                     owner,
@@ -412,11 +426,8 @@ class PackedKVCoordinator:
                 )
                 if not members:
                     continue
-            pages = (
-                shard_pages(bound, self.block, counts)
-                if counts
-                else (cdiv(bound, len(members) * self.block),) * len(members)
-            )
+            weights = counts or (1,) * len(members)
+            pages = shard_pages(bound, self.block, weights)
             if any(free[r] < n for r, n in zip(members, pages, strict=True)):
                 continue
             local_pages = pages[members.index(self.rank)] if self.rank in members else 0
@@ -451,7 +462,6 @@ class PackedKVCoordinator:
                     counts,
                     pages,
                 )
-            weights = counts or (1,) * len(members)
             for rank, n, reserved in zip(members, weights, pages, strict=True):
                 free[rank] -= reserved
                 if weighted:

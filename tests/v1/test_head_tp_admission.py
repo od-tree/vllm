@@ -89,8 +89,12 @@ def test_helper_rank_zero_survives_engine_request_conversion():
         cache_salt=None,
         data_parallel_rank=1,
         head_tp_helper_rank=0,
+        head_tp_members=(1, 0),
+        head_tp_head_counts=(1, 3),
     )
-    assert Request.from_engine_core_request(message, block_hasher=None).head_tp_proposed
+    request = Request.from_engine_core_request(message, block_hasher=None)
+    assert request.head_tp_proposed and request.head_tp_members == (1, 0)
+    assert request.head_tp_head_counts == (1, 3)
     message.head_tp_helper_rank = None
     assert not Request.from_engine_core_request(
         message, block_hasher=None
@@ -218,6 +222,53 @@ def test_joint_pages_and_local_execution_while_helping():
     assert not policy.joint_group(
         [0, 50], 10, (2,), free_pages=[2, 2], required=True, **kwargs
     )
+
+
+def test_new_request_can_choose_local_owner_before_binding():
+    from vllm.v1.head_tp_admission import JointRouter, RankWork
+
+    policy = LoadAdmission({}, 1024)
+    router = JointRouter(2, client=0, max_packed_requests=2)
+    router.observe(0, 1, RankWork(1_740_061, 0, (), 74, 1802, block_size=1280))
+    router.observe(1, 1, RankWork(216_561, 0, (), 1218, 1802, block_size=1280))
+    params = dict(
+        owner_order=(0, 1),
+        layouts=(),
+        forced=(),
+        token_budget=996_462,
+        block_size=1280,
+        required=False,
+    )
+    assert router.place_request(policy, 995_596, (1, 2), pinned=None, **params) == (
+        (1,),
+        (),
+    )
+    assert router.place_request(policy, 995_596, (1, 2), pinned=0, **params) == (
+        (0,),
+        (),
+    )
+
+    router.observe(1, 2, RankWork(216_561, 0, (), 300, 1802, block_size=1280))
+    assert router.place_request(policy, 995_596, (1, 2), pinned=None, **params) == (
+        (1,),
+        (),
+    )
+
+
+def test_joint_equal_peak_keeps_native_queue_order_for_local_candidate():
+    policy = LoadAdmission({}, 1024)
+    assert policy.joint_group(
+        [100, 10, 0],
+        5,
+        (1,),
+        pinned=None,
+        owner_order=(1, 2, 0),
+        available=[True] * 3,
+        free_pages=[10] * 3,
+        capacity=[10] * 3,
+        token_budget=10,
+        block_size=256,
+    ) == (1,)
 
 
 def test_unequal_head_cost_and_capacity():

@@ -1867,8 +1867,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         for rank, stats in enumerate(self.lb_engines):
             if len(stats) > 6:
                 router.observe(rank, *stats[6])
-        loads, available, free = router.view()
-        capacities = [s.capacity for s in router.snapshots]
         config = self.vllm_config
         limit = config.model_config.max_model_len
         budget = min(length + (request.sampling_params.max_tokens or limit), limit)
@@ -1887,35 +1885,27 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             "legacy_owner_first",
         ):
             pinned = native_order[0]
-        members, counts = policy.head_placement(
-            loads,
+        members, counts = router.place_request(
+            policy,
             length,
             sizes,
             layouts=self.head_splits if self.auto_head_split else (),
             forced=forced,
             pinned=pinned,
             owner_order=native_order,
-            available=available,
-            free_pages=free,
-            capacity=capacities,
             token_budget=budget,
             block_size=block,
             required=bool(width),
         )
-        if not members:
-            # Capacity pressure is transient. Let the chosen engine queue a
-            # mandatory request, or admit an ordinary request incrementally.
-            members = (pinned if pinned is not None else native_order[0],)
         if policy.routing == "shadow":
             logger.info("Head-TP shadow id=%s members=%s", request.request_id, members)
         else:
             request.head_tp_members = members
+            request.head_tp_head_counts = counts
             if policy.route_reservations:
-                pages = (budget + block * len(members) - 1) // (block * len(members))
-                if counts:
-                    from vllm.v1.head_tp_admission import shard_pages
+                from vllm.v1.head_tp_admission import shard_pages
 
-                    pages = shard_pages(budget, block, counts)
+                pages = shard_pages(budget, block, counts or (1,) * len(members))
                 request.head_tp_ticket = router.reserve(
                     request.request_id,
                     members,
@@ -1952,6 +1942,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         )
         request.head_tp_helper_rank = None
         request.head_tp_members = ()
+        request.head_tp_head_counts = ()
         request.head_tp_ticket = 0
         if eligible:
             from vllm.utils import length_from_prompt_token_ids_or_embeds
@@ -2016,11 +2007,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 request.head_tp_helper_rank = 1 - eng_index
         if eligible:
             logger.debug(
-                "Head-TP routing id=%s strategy=%s owner=%d proposed=%s helper=%s",
+                "Head-TP routing id=%s strategy=%s owner=%d proposed=%s "
+                "head_counts=%s helper=%s",
                 request.request_id,
                 policy.routing,
                 eng_index,
                 request.head_tp_members,
+                request.head_tp_head_counts,
                 request.head_tp_helper_rank,
             )
         chosen_engine = self.core_engines[eng_index]
