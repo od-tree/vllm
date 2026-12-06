@@ -2647,7 +2647,7 @@ class DPEngineCoreProc(EngineCoreProc):
             )
             self.next_head_tp_report = now + 0.1
             if (
-                self.packed_kv.cost_model.routing != "owner_first"
+                self.packed_kv.cost_model.routing != "legacy_owner_first"
                 or self.packed_kv.head_splits
             ):
                 route_work = self.packed_kv.route_work()

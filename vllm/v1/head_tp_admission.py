@@ -83,6 +83,7 @@ class LoadAdmission:
         if self.routing not in (
             "owner_first",
             "weighted_owner_first",
+            "legacy_owner_first",
             "shadow",
             "joint",
         ):
@@ -113,6 +114,10 @@ class LoadAdmission:
         ):
             raise ValueError("Invalid head_tp load admission cost parameters")
         self.copy_us_per_token = shard_bytes_per_token / (1000 * bandwidth)
+
+    @property
+    def uses_shard_load(self) -> bool:
+        return self.routing not in ("legacy_owner_first", "shadow")
 
     def select_group(
         self,
@@ -357,6 +362,8 @@ class RankWork(NamedTuple):
 
     other_shards: tuple[tuple[int, tuple[int, ...], tuple[int, ...]], ...] = ()
 
+    block_size: int = 0
+
     def shards(self):
         if self.members:
             yield self.packed, self.members, self.head_counts
@@ -380,19 +387,39 @@ class JointRouter:
         self.revisions = [-1] * world
         self.snapshots = [RankWork(0, 0, (), -1, -1)] * world
         self.pending: dict[
-            str, tuple[int, tuple[int, ...], int, tuple[int, ...], tuple[int, ...]]
+            str,
+            tuple[int, tuple[int, ...], int, tuple[int, ...], tuple[int, ...], int],
         ] = {}
         self.by_ticket: dict[int, str] = {}
         self.extra_work = [0.0] * world
         self.extra_pages = [0] * world
         self.extra_leases = [0] * world
         self.next_ticket = 0
+        self.block_size = 0
 
     def observe(self, rank, revision, report):
         if revision <= self.revisions[rank]:
             return
         self.revisions[rank] = revision
         work = RankWork(*report)
+        if work.block_size and not self.block_size:
+            self.block_size = work.block_size
+            for rid, entry in self.pending.items():
+                ticket, members, length, pages, counts, budget = entry
+                if budget:
+                    actual_pages = shard_pages(budget, self.block_size, counts)
+                    for rank, old, new in zip(
+                        members, pages, actual_pages, strict=True
+                    ):
+                        self.extra_pages[rank] += new - old
+                    self.pending[rid] = (
+                        ticket,
+                        members,
+                        length,
+                        actual_pages,
+                        counts,
+                        budget,
+                    )
         self.snapshots[rank] = work
         for client, ticket in work.tickets:
             if (
@@ -401,12 +428,19 @@ class JointRouter:
             ):
                 self.release(rid)
 
-    def reserve(self, request_id, members, length, pages, counts=()):
+    def reserve(self, request_id, members, length, pages, counts=(), *, token_budget=0):
         counts = counts or (1,) * len(members)
         pages = (pages,) * len(members) if isinstance(pages, int) else pages
         self.release(request_id)
         self.next_ticket += 1
-        self.pending[request_id] = (self.next_ticket, members, length, pages, counts)
+        self.pending[request_id] = (
+            self.next_ticket,
+            members,
+            length,
+            pages,
+            counts,
+            token_budget,
+        )
         self.by_ticket[self.next_ticket] = request_id
         self._adjust(members, length, pages, counts, 1)
         return self.next_ticket
@@ -414,7 +448,7 @@ class JointRouter:
     def release(self, request_id):
         entry = self.pending.pop(request_id, None)
         if entry is not None:
-            ticket, members, length, pages, counts = entry
+            ticket, members, length, pages, counts, _ = entry
             del self.by_ticket[ticket]
             self._adjust(members, length, pages, counts, -1)
 

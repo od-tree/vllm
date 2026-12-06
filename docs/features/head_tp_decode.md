@@ -286,10 +286,13 @@ engines revalidate at the existing wave boundary and can choose different
 helpers while retaining the owner and respecting required widths. No new
 collective is added to a steady decode step.
 
-For comparisons set `routing="owner_first"` for the original count-based
-owner and length heuristic, or `"weighted_owner_first"` to keep the count-based
-owner and use the new estimator. With `"shadow"` the frontend logs the
-hypothetical joint placement and dispatches through the original policy.
+`routing="owner_first"` keeps the native owner policy and scores local
+execution, the enabled widths, and any enabled unequal layouts for each new
+request using actual shard demand. `"weighted_owner_first"` is an alias.
+Use `"legacy_owner_first"` to reproduce the original owner-length heuristic.
+With `"shadow"` the frontend logs the hypothetical joint placement and
+dispatches through the original policy. Frontend page forecasts use the
+attention page size reported by the engines, including on hybrid models.
 `"route_reservations":false` disables the frontend's provisional demand
 charges for ablation. Keep the scheduling, graph and FA settings matched.
 
@@ -297,9 +300,10 @@ The native scheduler passes local prefills through and holds proposed or
 capacity-mandated requests before allocating their first KV slots. The engine
 piggybacks an admission/release flag on its existing global DP wave sync
 (step one and every `dp_sync_interval` steps). On an event each rank supplies
-at most one queued offer and its current free page count. Both ranks confirm
-the same winner, reserve the declared packed page budget up front, and
-execute the first prompt chunk with that layout. Optional rejected offers
+offers up to its packed request limit and its current free page count.
+All ranks confirm the same placements and incrementally charge each accepted
+lease's demand and pages before scoring the next offer. They reserve each
+packed page budget before executing the first prompt chunk. Optional rejected offers
 resume locally; capacity-mandated ones wait. This avoids a separate per-step
 placement collective. A proposal arriving between sync points may wait for
 the next one. Ordinary output streaming is supported; resumable input

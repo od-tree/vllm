@@ -186,6 +186,23 @@ def test_provisional_work_reconciles_with_actual_placement_once():
     assert "short" in router.pending
 
 
+def test_reported_page_size_rebases_unacknowledged_reservations():
+    from vllm.v1.head_tp_admission import JointRouter, RankWork
+
+    router = JointRouter(2, client=0, max_packed_requests=2)
+    ticket = router.reserve("long", (0, 1), 309_760, 606, token_budget=310_144)
+    router.observe(1, 1, RankWork(0, 0, (), 500, 500, block_size=1280))
+    assert router.view()[2][1] == 378  # 122 real attention pages.
+    router.observe(
+        0,
+        2,
+        RankWork(0, 309_760, (0, 1), 378, 500, ((0, ticket),), block_size=1280),
+    )
+    assert "long" not in router.pending
+    assert router.view()[0] == [154_880, 154_880]
+    assert router.view()[2] == [378, 500]
+
+
 def test_joint_pages_and_local_execution_while_helping():
     policy = LoadAdmission({}, 1024)
     kwargs = dict(

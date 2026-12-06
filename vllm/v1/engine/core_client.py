@@ -1814,8 +1814,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             )
             self.auto_head_split = options.get("auto_head_split", False)
             self.frontend_admission = LoadAdmission(options, shard_bytes)
-            if self.frontend_admission.routing != "owner_first" or self.head_splits:
-                self.joint_router = JointRouter(len(self.core_engines), client_index, packed_request_limit(options))
+            if (
+                self.frontend_admission.routing != "legacy_owner_first"
+                or self.head_splits
+            ):
+                self.joint_router = JointRouter(
+                    len(self.core_engines), client_index, packed_request_limit(options)
+                )
             self.head_tp_limit = min(
                 vllm_config.model_config.max_model_len,
                 int(options.get("max_context", vllm_config.model_config.max_model_len)),
@@ -1867,7 +1872,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         config = self.vllm_config
         limit = config.model_config.max_model_len
         budget = min(length + (request.sampling_params.max_tokens or limit), limit)
-        block = config.cache_config.block_size
+        block = router.block_size or config.cache_config.block_size
         extras = request.sampling_params.extra_args or {}
         forced = tuple(extras.get("head_tp_heads", ()))
         width = extras.get("head_tp_size") or (len(forced) if forced else None)
@@ -1876,7 +1881,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             if width
             else ((1, *self.head_tp_sizes) if length <= self.head_tp_limit else (1,))
         )
-        if policy.routing in ("owner_first", "weighted_owner_first") and pinned is None:
+        if pinned is None and policy.routing in (
+            "owner_first",
+            "weighted_owner_first",
+            "legacy_owner_first",
+        ):
             pinned = native_order[0]
         members, counts = policy.head_placement(
             loads,
@@ -1908,7 +1917,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
                     pages = shard_pages(budget, block, counts)
                 request.head_tp_ticket = router.reserve(
-                    request.request_id, members, length, pages, counts
+                    request.request_id,
+                    members,
+                    length,
+                    pages,
+                    counts,
+                    token_budget=budget,
                 )
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
@@ -1949,7 +1963,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             eligible
             and self.joint_router is not None
             and (
-                policy.routing != "owner_first"
+                policy.routing != "legacy_owner_first"
                 or self.auto_head_split
                 or (request.sampling_params.extra_args or {}).get("head_tp_heads")
             )

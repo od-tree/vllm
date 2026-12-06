@@ -215,6 +215,7 @@ class PackedKVCoordinator:
             tuple(tickets),
             head_counts,
             tuple(shards[1:]),
+            block_size=self.block,
         )
 
     def admission_event(self):
@@ -275,10 +276,7 @@ class PackedKVCoordinator:
                     self.local_fallbacks.add(req_id)
                 del pending[req_id]
 
-        weighted = (
-            self.cost_model.routing in ("joint", "weighted_owner_first")
-            or self.auto_head_split
-        )
+        weighted = self.cost_model.uses_shard_load or self.auto_head_split
         context = (
             self.route_work(include_tickets=False)
             if weighted
@@ -456,7 +454,7 @@ class PackedKVCoordinator:
             weights = counts or (1,) * len(members)
             for rank, n, reserved in zip(members, weights, pages, strict=True):
                 free[rank] -= reserved
-                if weighted or self.auto_head_split:
+                if weighted:
                     loads[rank] += length * n / sum(weights)
 
     def gather(self, value):

@@ -335,6 +335,51 @@ def test_joint_route_binds_owner_after_choosing_group():
     assert pinned.head_tp_members[0] == 0
 
 
+@pytest.mark.parametrize("reported", [False, True])
+def test_owner_first_splits_second_long_request_using_shard_load(reported):
+    from vllm.v1.head_tp_admission import JointRouter, LoadAdmission, RankWork
+
+    client = _make_dplb_client(2)
+    client.joint_router = JointRouter(2, client=0, max_packed_requests=2)
+    client.frontend_admission = LoadAdmission({"routing": "owner_first"}, 1024)
+    client.head_tp_sizes = (2,)
+    client.head_tp_limit = 1_010_000
+    client.vllm_config.model_config = SimpleNamespace(max_model_len=1_010_000)
+    client.vllm_config.cache_config = SimpleNamespace(block_size=256)
+    first = make_request(SamplingParams(max_tokens=384), [10] * 309_760)
+    first.data_parallel_rank = 0
+    assert client.get_core_engine_for_request(first) == client.core_engines[0]
+    assert first.head_tp_members == (0, 1)
+
+    if reported:
+        work = RankWork(
+            0,
+            309_760,
+            (0, 1),
+            310,
+            500,
+            ((0, first.head_tp_ticket),),
+            block_size=1280,
+        )
+        # The legacy load columns charge the full prompt to its owner.
+        client.lb_engines[0] = [0, 1, 0.4, 309_760, 309_760, False, (1, work)]
+        client.lb_engines[1] = [
+            0,
+            0,
+            0.4,
+            0,
+            0,
+            False,
+            (1, RankWork(0, 0, (), 310, 500, block_size=1280)),
+        ]
+
+    second = make_request(SamplingParams(max_tokens=384), [10] * 659_796)
+    second.data_parallel_rank = 1
+    assert client.get_core_engine_for_request(second) == client.core_engines[1]
+    assert second.head_tp_members == (1, 0)
+    assert client.joint_router.view()[0] == [484_778, 484_778]
+
+
 def test_dplb_in_flight_request_stays_on_same_engine():
     client = _make_dplb_client()
     request = make_request(SamplingParams(max_tokens=1))
