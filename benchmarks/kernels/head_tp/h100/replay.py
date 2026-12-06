@@ -194,6 +194,15 @@ def launch_vllm(args, rows, rep):
 def launch_nano(args, repetitions):
     from importlib.util import find_spec
 
+    attention_backend = os.environ.get("NANODEPLOY_GQA_ATTENTION_BACKEND", "fa3")
+    if attention_backend not in ("fa3", "fa4"):
+        raise ValueError(f"Unknown NanoEngine GQA attention backend: {attention_backend}")
+    if (
+        attention_backend == "fa4"
+        and find_spec("nanodeploy.kernels.gqa_attention") is None
+    ):
+        raise RuntimeError("NanoEngine FA4 requires the nano-fa4-gqa.patch adapter")
+
     import ray
     from nanodeploy import LLM, SamplingParams
     from nanodeploy.engine.sequence import Sequence
@@ -240,6 +249,7 @@ def launch_nano(args, repetitions):
         json.dumps(
             dict(
                 nano_config,
+                gqa_attention_backend=attention_backend,
                 qwen_owner_prefill_adapter_installed=(
                     find_spec("nanodeploy.worker.gqa_prefill") is not None
                 ),

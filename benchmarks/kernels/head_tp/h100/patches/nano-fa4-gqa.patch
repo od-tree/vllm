@@ -1,0 +1,211 @@
+diff --git a/nanodeploy/engine/ray_executor.py b/nanodeploy/engine/ray_executor.py
+index a3bf4eb..c22540b 100755
+--- a/nanodeploy/engine/ray_executor.py
++++ b/nanodeploy/engine/ray_executor.py
+@@ -145,6 +145,7 @@ class RayExecutor:
+             "SLIME_VISIBLE_DEVICES",
+             "SLIME_GID_INDEX",
+             "SLIME_QP_NUM",
++            "NANODEPLOY_GQA_ATTENTION_BACKEND",
+             "NANODEPLOY_LOG_DECODE_A2A_MASKS",
+             "NANODEPLOY_LOG_LEVEL",
+             "NANODEPLOY_RPC_BUFFER_SIZE",
+diff --git a/nanodeploy/kernels/attention.py b/nanodeploy/kernels/attention.py
+index 4520fdb..e0f1475 100755
+--- a/nanodeploy/kernels/attention.py
++++ b/nanodeploy/kernels/attention.py
+@@ -3,7 +3,6 @@ from typing import Optional, Union
+ import torch
+ import triton
+ import triton.language as tl
+-from flash_attn_interface import _flash_attn_forward
+ from triton.language.extra import libdevice
+ 
+ 
+@@ -62,7 +61,7 @@ def kernel_inter_rank_gqa_fwd_batch_decode_combine_kv(
+ 
+     tl.store(
+         o + cur_batch * stride_obs + cur_head * stride_oh + offs_d,
+-        acc / e_sum,
++        tl.where(e_sum > 0.0, acc / e_sum, 0.0),
+         mask=mask_d,
+     )
+ 
+diff --git a/nanodeploy/kernels/gqa_attention.py b/nanodeploy/kernels/gqa_attention.py
+new file mode 100644
+index 0000000..dfdcff2
+--- /dev/null
++++ b/nanodeploy/kernels/gqa_attention.py
+@@ -0,0 +1,86 @@
++"""GQA attention dispatch for NanoEngine's paged KV and SP merge."""
++
++import os
++
++import torch
++
++
++class FlashAttention3GQA:
++    def __init__(self):
++        from flash_attn_interface import flash_attn_varlen_func, flash_attn_with_kvcache
++
++        self._prefill = flash_attn_varlen_func
++        self._decode = flash_attn_with_kvcache
++
++    def prefill(
++        self, q, k, v, *, cu_q, cu_k, max_q, max_k, scale, page_table,
++    ):
++        if page_table is not None:
++            return self._decode(
++                q, k, v, cu_seqlens_q=cu_q, max_seqlen_q=max_q,
++                cache_seqlens=cu_k[1:] - cu_k[:-1], page_table=page_table,
++                softmax_scale=scale, causal=True,
++            )
++        return self._prefill(
++            q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
++            max_seqlen_q=max_q, max_seqlen_k=max_k, softmax_scale=scale,
++            causal=True,
++        )
++
++    def decode(self, q, k_cache, v_cache, *, lengths, page_table, scale):
++        return self._decode(
++            q, k_cache, v_cache, cache_seqlens=lengths,
++            page_table=page_table, softmax_scale=scale, causal=False,
++            return_softmax_lse=True,
++        )[:2]
++
++
++class FlashAttention4GQA:
++    def __init__(self):
++        from flash_attn.cute.interface import _flash_attn_fwd
++
++        self._forward = _flash_attn_fwd
++
++    def prefill(
++        self, q, k, v, *, cu_q, cu_k, max_q, max_k, scale, page_table,
++    ):
++        if page_table is None:
++            kv_metadata = {"cu_seqlens_k": cu_k}
++        else:
++            # FA4 paged prefill consumes per-row lengths and a physical table
++            # instead of the cumulative offsets used for linear KV.
++            kv_metadata = {
++                "seqused_k": cu_k[1:] - cu_k[:-1],
++                "page_table": page_table,
++            }
++        return self._forward(
++            q, k, v, cu_seqlens_q=cu_q, max_seqlen_q=max_q, max_seqlen_k=max_k,
++            softmax_scale=scale, causal=True, num_splits=1, **kv_metadata,
++        )[0]
++
++    def decode(self, q, k_cache, v_cache, *, lengths, page_table, scale):
++        # Dense [batch, 1, heads, dim] Q preserves FA3's FP32 LSE layout
++        # [batch, heads, 1]. Use a host shape bound to avoid synchronizing
++        # lengths and to keep auto SplitKV launch planning graph-safe.
++        output, lse = self._forward(
++            q, k_cache, v_cache, seqused_k=lengths,
++            page_table=page_table, max_seqlen_q=1,
++            max_seqlen_k=page_table.shape[-1] * k_cache.shape[1],
++            softmax_scale=scale, causal=False, return_lse=True,
++            num_splits=0,
++        )[:2]
++        # Empty or padded ranks represent zero softmax mass. Do this on
++        # device so the mask follows length changes after graph capture.
++        empty = lengths == 0
++        output.masked_fill_(empty[:, None, None, None], 0)
++        lse.masked_fill_(empty[:, None, None], -torch.inf)
++        return output, lse
++
++
++def get_gqa_attention_backend():
++    selected = os.environ.get("NANODEPLOY_GQA_ATTENTION_BACKEND", "fa3")
++    if selected == "fa3":
++        return FlashAttention3GQA()
++    if selected == "fa4":
++        return FlashAttention4GQA()
++    raise ValueError(f"Unknown NanoEngine GQA attention backend: {selected!r}")
+diff --git a/nanodeploy/layers/attention.py b/nanodeploy/layers/attention.py
+index f53130a..d7b5459 100755
+--- a/nanodeploy/layers/attention.py
++++ b/nanodeploy/layers/attention.py
+@@ -4,7 +4,7 @@ except ModuleNotFoundError:
+     flash_mla = None  # unused by GQA
+ import torch
+ 
+-from flash_attn_interface import flash_attn_varlen_func, flash_attn_with_kvcache
++from nanodeploy.kernels.gqa_attention import get_gqa_attention_backend
+ from nanodeploy.kernels.attention import inter_rank_gqa_fwd_batch_decode_combine_kv
+ from nanodeploy.kernels.copy import (
+     copy_batch_indexed_triton,
+@@ -78,6 +78,7 @@ class FlashAttentionImpl:
+         self.head_dim = head_dim
+         self.scale = scale
+         self.num_kv_heads = num_kv_heads
++        self.gqa_attention = get_gqa_attention_backend()
+ 
+     def forward(
+         self,
+@@ -94,18 +95,21 @@ class FlashAttentionImpl:
+         sp_size = get_dist_context().attn_sp_world_size
+         use_sp_a2a = sp_size > 1 and context.use_sp_a2a
+         if context.is_prefill:
+-            if context.block_tables is not None:  # prefix cache
+-                k, v = k_cache, v_cache
+-            o = flash_attn_varlen_func(
+-                q,
+-                k,
+-                v,
+-                max_seqlen_q=context.max_seqlen_q,
+-                cu_seqlens_q=context.cu_seqlens_q,
+-                max_seqlen_k=context.max_seqlen_k,
+-                cu_seqlens_k=context.cu_seqlens_k,
+-                softmax_scale=self.scale,
+-                causal=True,
++            page_table = context.block_tables
++            if page_table is None:
++                prefill_k, prefill_v = k, v
++            else:
++                # Prefix history is local to this SP rank. The scheduler
++                # supplies a dense [SP, max_num_seqs, blocks] table.
++                batch = context.cu_seqlens_q.shape[0] - 1
++                if page_table.ndim == 3:
++                    page_table = page_table[sp_rank, :batch]
++                prefill_k, prefill_v = k_cache, v_cache
++            o = self.gqa_attention.prefill(
++                q, prefill_k, prefill_v,
++                cu_q=context.cu_seqlens_q, cu_k=context.cu_seqlens_k,
++                max_q=context.max_seqlen_q, max_k=context.max_seqlen_k,
++                scale=self.scale, page_table=page_table,
+             )
+             if context.prefill_kv_ranges is not None:
+                 from nanodeploy.worker.gqa_prefill import write_split_kv
+@@ -168,16 +172,11 @@ class FlashAttentionImpl:
+                 ]
+                 block_tables = context.block_tables[: context.attention_compute_bs]
+ 
+-            o, lse = flash_attn_with_kvcache(
+-                q.unsqueeze(1),
+-                k_cache,
+-                v_cache,
+-                cache_seqlens=context_lens,
+-                page_table=block_tables,
+-                softmax_scale=self.scale,
+-                causal=False,
+-                return_softmax_lse=True,
+-            )[:2]
++            o, lse = self.gqa_attention.decode(
++                q.unsqueeze(1), k_cache, v_cache,
++                lengths=context_lens, page_table=block_tables,
++                scale=self.scale,
++            )
+ 
+             if use_sp_a2a:
+                 sp_context = get_sp_context()
+@@ -351,6 +350,8 @@ class FlashMLAImpl:
+         if context.cu_seqlens_q is None or context.cu_seqlens_k is None:
+             raise RuntimeError("Native MLA prefill requires varlen sequence offsets")
+ 
++        from flash_attn_interface import flash_attn_varlen_func
++
+         output = flash_attn_varlen_func(
+             q,
+             k,

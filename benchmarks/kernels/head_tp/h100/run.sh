@@ -26,13 +26,17 @@ cd "$work"
 trace=${HEADTP_REPLAY:-"$PWD/issue05.csv.gz"}
 start=${4:-10775}
 count=${5:-15}
-model_type=$("$h100_home/vllm-env/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_type"])' "$model/config.json")
+venv=vllm-env
+if [[ $mode == nano ]]; then venv=nano-env; fi
+model_type=$("$h100_home/$venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_type"])' "$model/config.json")
 model_args=()
 flash_attn_version=${HEADTP_FLASH_ATTN_VERSION:-3}
 if [[ ! $flash_attn_version =~ ^[34]$ ]]; then
     echo 'HEADTP_FLASH_ATTN_VERSION must be 3 or 4.' >&2
     exit 2
 fi
+default_moe_backend=deep_gemm
+if [[ $flash_attn_version == 4 ]]; then default_moe_backend=auto; fi
 default_context=491520
 export HEADTP_SERVED_NAME=qwen-2507
 if [[ $model_type == qwen3_5_moe ]]; then
@@ -51,12 +55,11 @@ output=$(mktemp -d "$PWD/runs/$mode-$phase-$kind-$start-XXXXXX")
 printf 'Results in %s\n' "$output"
 nvidia-smi topo -m > "$output/topology.txt"
 grep -Eq 'NV[0-9]+' "$output/topology.txt"
-venv=vllm-env
-if [[ $mode == nano ]]; then venv=nano-env; fi
 "$h100_home/$venv/bin/python" -c 'import torch; assert torch.cuda.device_count()==2 and all(torch.cuda.can_device_access_peer(i,1-i) for i in range(2))'
 
 if [[ $mode == nano ]]; then
-    export CUDA_HOME=/usr/local/cuda-12.9
+    export CUDA_HOME=${HEADTP_NANO_CUDA_HOME:-/usr/local/cuda-12.9}
+    export NANODEPLOY_GQA_ATTENTION_BACKEND=${NANODEPLOY_GQA_ATTENTION_BACKEND:-fa$flash_attn_version}
     export PATH="$h100_home/nano-env/bin:$CUDA_HOME/bin:$PATH"
     site=$(python -c 'import torch; from pathlib import Path; print(Path(torch.__file__).resolve().parent.parent)')
     export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$site/torch/lib:${LD_LIBRARY_PATH:-}"
@@ -67,7 +70,7 @@ if [[ $mode == nano ]]; then
     timeout -k 30 3600 python "$h100_home/bench/replay.py" "$mode" "$phase" "$kind" \
         "$trace" "$start" "$count" "$output" "$model" >"$output/engine.log" 2>&1
 else
-    export CUDA_HOME=/usr/local/cuda-13.0
+    export CUDA_HOME=${HEADTP_VLLM_CUDA_HOME:-/usr/local/cuda-13.0}
     export PATH="$h100_home/vllm-env/bin:$CUDA_HOME/bin:$PATH" PYTHONPATH="$h100_home/vllm"
     export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=LBHNC VLLM_SKIP_P2P_CHECK=1
     export VLLM_ALLREDUCE_USE_FLASHINFER=0 VLLM_ALLREDUCE_USE_SYMM_MEM=0 OMP_NUM_THREADS=4
@@ -111,7 +114,7 @@ else
         --max-num-batched-tokens "${HEADTP_MAX_NUM_BATCHED_TOKENS:-4096}" \
         --gpu-memory-utilization 0.87 --attention-backend FLASH_ATTN \
         --attention-config "{\"flash_attn_version\":$flash_attn_version}" \
-        --block-size 256 --moe-backend deep_gemm \
+        --block-size 256 --moe-backend "${HEADTP_MOE_BACKEND:-$default_moe_backend}" \
         --disable-custom-all-reduce --no-enable-flashinfer-autotune \
         --compilation-config "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[${HEADTP_CUDAGRAPH_SIZES:-1,2,4,8}]}" \
         "${args[@]}" >"$output/engine.log" 2>&1 &

@@ -156,6 +156,10 @@ the SM103 vLLM environment at `HEADTP_HOME/vllm-env` and select
 capture sizes. `HEADTP_ADDITIONAL_CONFIG` can specify the Head-TP policy and
 split cap for an ablation.
 
+Use the same `HEADTP_MOE_BACKEND` across the vLLM comparison arms. The FA4
+launcher defaults to `auto`, which lets vLLM resolve a backend for the model
+and GPU. The H100 FA3 launcher keeps its `deep_gemm` default.
+
 For Qwen3.5 dummy prefill, install the adapter in the disposable checkout and
 set `HEADTP_QWEN35_SYNTHETIC_HISTORY=1`. Stage the 4× YaRN text configuration
 in the model directory and set `MAX_CONTEXT=1010000` for the untruncated
@@ -166,6 +170,18 @@ experiments, apply `patches/v2-dp-nccl.patch` to the DP2 and Head-TP checkouts
 and set `HEADTP_DP_NCCL=1`. Apply `patches/disable-legacy-exchange.patch`
 to the native DP2 comparison checkout. Record the physical page size,
 kernel page size, replay coverage, and any fallback on each run.
+
+For the NanoEngine Qwen3 GQA comparison, apply `patches/nano-fa4-gqa.patch`
+after `nano-adapt.patch` and `nano-qwen-owner-prefill.patch`. Rebuild NanoEngine
+and provision the SM103 DLSlime and DeepEP extensions in its own Python
+environment. The B300 build uses Torch 2.10.0+cu129, CUDA 12.9.86 and
+CuTeDSL 4.8.0 with FA4 source at `af5422c5c24e2f464d394295c5b2f659f9332217`.
+Install FA4 in the NanoEngine environment.
+`HEADTP_FLASH_ATTN_VERSION=4` selects FA4 for the replay launcher.
+`NANODEPLOY_GQA_ATTENTION_BACKEND` can override the NanoEngine selection.
+`HEADTP_NANO_CUDA_HOME` and `HEADTP_VLLM_CUDA_HOME` select the toolkits for their
+respective environments. The NanoEngine patch preserves FP32 LSE for the
+SP reduction and leaves the GQA cache and communication layouts intact.
 
 ## Download breakdown of instance 63068307
 
