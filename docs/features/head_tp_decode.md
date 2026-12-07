@@ -298,8 +298,8 @@ The layout handshake runs at a DP wave boundary.
 
 `head_tp.load_report_interval_ms` controls periodic load reports with unchanged
 queue counts and defaults to 100 ms. Queue changes and committed layout
-updates still report promptly. The admission cost defaults were calibrated for
-the initial H100 BF16 setup. Keep the same values for matched comparisons and
+updates still report promptly. The admission cost defaults come from the
+initial H100 BF16 estimates. Keep the same values for matched comparisons and
 record explicit overrides when calibrating a different model or topology.
 
 `routing="owner_first"` keeps the native owner policy and scores local
@@ -319,9 +319,11 @@ to try bounded graph plan reuse. The default is 1, which performs the full
 agreement every step. This option requires a fixed DP world without fault
 tolerance or LoRA. For ordinary and packed FULL single-token decode, a full
 agreement can cover up to the configured number of dispatches. Each reuse
-requires a unanimous one-integer CPU DP vote. A changed dispatch shape, a
-layout update, or a packed route that fails to advance triggers a full
-agreement. The scheduler still admits requests each step and publishes
+requires a unanimous CPU DP vote. Native attention can reuse a plan when the
+local row counts change inside the agreed global bucket. Packed attention uses
+one integer for the vote and requires stable dispatch shapes and advancing
+routes. A layout update triggers a full agreement. The scheduler still admits
+requests each step and publishes
 individual tokens. Each worker logs native and packed reuse counts and
 rejection reasons at shutdown. Use the same workload with window 1 to measure
 the savings and the cost of unsuccessful votes.

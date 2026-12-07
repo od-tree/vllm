@@ -2295,6 +2295,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.dp_rank,
                     dummy_run,
                     dp_call=dp_call,
+                    plan_reused=dp_sync_state.plan_reused if dp_sync_state else False,
                 )
         else:
             # For piecewise and eager mode, just call model().

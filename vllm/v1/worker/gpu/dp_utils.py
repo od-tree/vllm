@@ -61,6 +61,7 @@ class DPSyncState:
     needs_packed_kv: bool = False
     packed_routes: tuple[tuple[int, int], ...] = ()
     full_decode: bool = False
+    plan_reused: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,9 @@ class DecodePlanWindow:
         self.remaining = 0
         self.plan: tuple[BatchExecutionDescriptor, DPSyncState] | None = None
         self.local_dispatch: DecodeDispatch | None = None
+        self.local_bucket = 0
         self.vote = torch.zeros(1, dtype=torch.int32, device="cpu")
+        self.native_vote: torch.Tensor | None = None
         self.counts: Counter[str] = Counter()
 
     def invalidate_layout(self) -> None:
@@ -106,6 +109,7 @@ class DecodePlanWindow:
             return None
         assert self.plan is not None
         desc, sync = self.plan
+        local_bucket = self.local_bucket
         routes = tuple((pos + 1, n) if n else (pos, n) for pos, n in sync.packed_routes)
         slots = len(local_routes)
         expected = routes[dp_rank * slots : (dp_rank + 1) * slots]
@@ -115,23 +119,77 @@ class DecodePlanWindow:
             veto = "not_uniform_graph"
         elif graph_manager is None or desc not in graph_manager.graphs:
             veto = "graph_unavailable"
-        elif self.local_dispatch != dispatch:
-            veto = "dispatch_changed"
         elif len(routes) != dp_size * slots or expected != local_routes:
             veto = "route_changed"
         else:
             veto = None
-        self.vote.fill_(int(veto is None))
-        get_dp_group().cpu_all_reduce_(self.vote)
-        if int(self.vote.item()) != dp_size:
-            self.counts[veto or "peer_veto"] += 1
-            return None
+            if self.local_dispatch != dispatch:
+                if (
+                    sync.needs_packed_kv
+                    or replace(
+                        self.local_dispatch,
+                        num_reqs=dispatch.num_reqs,
+                        num_tokens=dispatch.num_tokens,
+                    )
+                    != dispatch
+                ):
+                    veto = "dispatch_changed"
+                else:
+                    local_desc = graph_manager.dispatch(
+                        dispatch.num_reqs,
+                        dispatch.num_tokens,
+                        1,
+                        dispatch.num_active_loras,
+                        max_query_len=dispatch.max_query_len,
+                    )
+                    if local_desc.cg_mode != CUDAGraphMode.FULL:
+                        veto = "not_uniform_graph"
+                    else:
+                        local_bucket = local_desc.num_tokens
+
+        num_reqs = sync.num_reqs
+        if sync.needs_packed_kv:
+            self.vote.fill_(int(veto is None))
+            get_dp_group().cpu_all_reduce_(self.vote)
+            if int(self.vote.item()) != dp_size:
+                self.counts[veto or "peer_veto"] += 1
+                return None
+        else:
+            # With native attention, local rows can change while the global
+            # graph bucket remains the same. Zero marks a veto; real and
+            # dummy FULL decode dispatches both have a positive local bucket.
+            if self.native_vote is None:
+                self.native_vote = torch.zeros(
+                    2, dp_size, dtype=torch.int32, device="cpu"
+                )
+            vote = self.native_vote
+            vote.zero_()
+            if veto is None:
+                vote[0, dp_rank] = local_bucket
+                vote[1, dp_rank] = dispatch.num_reqs
+            get_dp_group().cpu_all_reduce_(vote)
+            buckets = vote[0]
+            if int(buckets.min()) == 0:
+                self.counts[veto or "peer_veto"] += 1
+                return None
+            if int(buckets.max()) != desc.num_tokens:
+                self.counts["bucket_changed"] += 1
+                return None
+            num_reqs = int(vote[1].max())
 
         self.remaining -= 1
         self.counts["packed_reuse" if sync.needs_packed_kv else "native_reuse"] += 1
-        if routes != sync.packed_routes:
-            sync = replace(sync, packed_routes=routes)
+        if (
+            not sync.plan_reused
+            or routes != sync.packed_routes
+            or num_reqs != sync.num_reqs
+        ):
+            sync = replace(
+                sync, packed_routes=routes, num_reqs=num_reqs, plan_reused=True
+            )
         self.plan = desc, sync
+        self.local_dispatch = dispatch
+        self.local_bucket = local_bucket
         return self.plan
 
     def remember(
@@ -139,6 +197,7 @@ class DecodePlanWindow:
         dispatch: DecodeDispatch,
         desc: BatchExecutionDescriptor,
         sync: DPSyncState | None,
+        local_bucket: int,
     ) -> None:
         self.remaining = 0
         self.plan = None
@@ -147,6 +206,7 @@ class DecodePlanWindow:
             self.plan = desc, sync
             if desc.cg_mode == CUDAGraphMode.FULL:
                 self.local_dispatch = dispatch
+                self.local_bucket = local_bucket
             self.remaining = self.steps - 1
             self.counts["refresh"] += 1
         else:
@@ -197,7 +257,7 @@ def sync_cudagraph_and_dp_padding(
         tensor[field.ROUTES, dp_rank], tensor[field.PACKED, dp_rank] = packed_route
     if packed_batch_routes:
         tensor[field.PACKED, dp_rank] = int(any(n for _, n in packed_batch_routes))
-        tensor[field.ROUTES:, dp_rank] = torch.tensor(
+        tensor[field.ROUTES :, dp_rank] = torch.tensor(
             packed_batch_routes, dtype=tensor.dtype
         ).flatten()
     if should_skip_dp_coordination():
@@ -216,7 +276,7 @@ def sync_cudagraph_and_dp_padding(
 
     if packed_batch_routes:
         # Global index = owner * slots_per_owner + local lease slot.
-        routes = tuple(map(tuple, tensor[field.ROUTES:].T.reshape(-1, 2).tolist()))
+        routes = tuple(map(tuple, tensor[field.ROUTES :].T.reshape(-1, 2).tolist()))
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -548,5 +608,5 @@ def dispatch_cg_and_sync_dp(
     )
     if local_dispatch is not None:
         assert decode_plan_window is not None
-        decode_plan_window.remember(local_dispatch, desc, sync)
+        decode_plan_window.remember(local_dispatch, desc, sync, batch_desc.num_tokens)
     return desc, sync

@@ -161,14 +161,14 @@ def test_head_tp_captures_separate_native_and_packed_keys(monkeypatch):
     # Exercise refresh, native reuse and expiry, a remote-only route change,
     # packed advancement, and local layout invalidation with unchanged shape.
     next_peer = (-1, 0)
-    for peer, invalidate in (
-        ((-1, 0), False),
-        ((-1, 0), False),
-        ((-1, 0), False),
-        ((-1, 0), False),
-        ((109042, 1), False),
-        ((109043, 1), False),
-        ((109044, 1), True),
+    for peer, invalidate, rows in (
+        ((-1, 0), False, 1),
+        ((-1, 0), False, 2),
+        ((-1, 0), False, 1),
+        ((-1, 0), False, 1),
+        ((109042, 1), False, 1),
+        ((109043, 1), False, 1),
+        ((109044, 1), True, 1),
     ):
         if invalidate:
             window.invalidate_layout()
@@ -176,8 +176,12 @@ def test_head_tp_captures_separate_native_and_packed_keys(monkeypatch):
         def add_peer(tensor, peer=peer, next_peer=next_peer):
             if tensor.ndim == 1:
                 tensor.add_(int(peer == next_peer))
+            elif tensor.shape[0] == 2:
+                tensor[0, 1] = native.num_tokens if peer == next_peer else 0
+                tensor[1, 1] = 1
             else:
                 tensor[:, 1] = tensor[:, 0]
+                tensor[0, 1] = tensor[5, 1] = 1
                 tensor[8, 1], tensor[7, 1] = peer
 
         with patch.object(
@@ -186,9 +190,17 @@ def test_head_tp_captures_separate_native_and_packed_keys(monkeypatch):
             return_value=SimpleNamespace(cpu_all_reduce_=add_peer),
         ):
             desc, sync = dispatch_cg_and_sync_dp(
-                manager, 1, 1, 1, 2, 0, packed_route=(-1, 0), decode_plan_window=window
+                manager,
+                rows,
+                rows,
+                1,
+                2,
+                0,
+                packed_route=(-1, 0),
+                decode_plan_window=window,
             )
         assert sync is not None
+        assert sync.num_reqs == rows
         assert sync.packed_routes == ((-1, 0), peer)
         assert desc == (native.for_packed_decode() if peer[1] else native)
         next_peer = (peer[0] + 1, 1) if peer[1] else peer

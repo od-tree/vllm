@@ -137,10 +137,13 @@ class ReplayProfile:
                     dp_call=fields.get("dp_call"),
                 )
 
-    def replay(self, manager, desc, batch, rank, dummy, *, dp_call=None):
+    def replay(
+        self, manager, desc, batch, rank, dummy, *, dp_call=None, plan_reused=False
+    ):
         self.drain(rank)
         fields = dict(
             dp_call=dp_call,
+            plan_reused=plan_reused,
             bucket=desc.num_tokens,
             packed=desc.packed_heads,
             asymmetric_graph=desc.asymmetric_heads,
