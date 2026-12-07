@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, replace
+from enum import IntEnum
 
 import torch
 import torch.distributed as dist
@@ -18,6 +19,18 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     CudaGraphManager,
 )
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
+
+
+class _DispatchField(IntEnum):
+    TOKENS = 0
+    GRAPH_MODE = 1
+    UNIFORM_TOKENS = 2
+    MAX_QUERY_LEN = 3
+    UBATCH = 4
+    REQUESTS = 5
+    SKIP_DRAFTS = 6
+    PACKED = 7
+    ROUTES = 8
 
 
 @dataclass(frozen=True)
@@ -164,26 +177,27 @@ def sync_cudagraph_and_dp_padding(
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    width = 7 if needs_packed_kv is None else 8
+    field = _DispatchField
+    width = field.PACKED if needs_packed_kv is None else field.ROUTES
     if packed_route is not None:
-        width = 9
+        width = field.ROUTES + 1
     if packed_batch_routes:
-        width = 8 + 2 * len(packed_batch_routes)
+        width = field.ROUTES + 2 * len(packed_batch_routes)
     tensor = torch.zeros(width, dp_size, dtype=torch.int32, device="cpu")
-    tensor[0][dp_rank] = num_tokens
-    tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
-    tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
-    tensor[3][dp_rank] = max_query_len or -1  # (-1 means None)
-    tensor[4][dp_rank] = int(allow_ubatching)
-    tensor[5][dp_rank] = num_reqs
-    tensor[6][dp_rank] = int(allow_skip_drafts)
+    tensor[field.TOKENS, dp_rank] = num_tokens
+    tensor[field.GRAPH_MODE, dp_rank] = desired_batch_desc.cg_mode.value
+    tensor[field.UNIFORM_TOKENS, dp_rank] = uniform_token_count or 0  # None = 0
+    tensor[field.MAX_QUERY_LEN, dp_rank] = max_query_len or -1  # None = -1
+    tensor[field.UBATCH, dp_rank] = int(allow_ubatching)
+    tensor[field.REQUESTS, dp_rank] = num_reqs
+    tensor[field.SKIP_DRAFTS, dp_rank] = int(allow_skip_drafts)
     if needs_packed_kv is not None:
-        tensor[7][dp_rank] = int(needs_packed_kv)
+        tensor[field.PACKED, dp_rank] = int(needs_packed_kv)
     if packed_route is not None:
-        tensor[8, dp_rank], tensor[7, dp_rank] = packed_route
+        tensor[field.ROUTES, dp_rank], tensor[field.PACKED, dp_rank] = packed_route
     if packed_batch_routes:
-        tensor[7, dp_rank] = int(any(n for _, n in packed_batch_routes))
-        tensor[8:, dp_rank] = torch.tensor(
+        tensor[field.PACKED, dp_rank] = int(any(n for _, n in packed_batch_routes))
+        tensor[field.ROUTES:, dp_rank] = torch.tensor(
             packed_batch_routes, dtype=tensor.dtype
         ).flatten()
     if should_skip_dp_coordination():
@@ -193,16 +207,16 @@ def sync_cudagraph_and_dp_padding(
 
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
-    num_tokens_across_dp_full = tensor[0]
+    num_tokens_across_dp_full = tensor[field.TOKENS]
     routes = (
-        tuple(zip(tensor[8].tolist(), tensor[7].tolist()))
+        tuple(zip(tensor[field.ROUTES].tolist(), tensor[field.PACKED].tolist()))
         if packed_route is not None
         else ()
     )
 
     if packed_batch_routes:
         # Global index = owner * slots_per_owner + local lease slot.
-        routes = tuple(map(tuple, tensor[8:].T.reshape(-1, 2).tolist()))
+        routes = tuple(map(tuple, tensor[field.ROUTES:].T.reshape(-1, 2).tolist()))
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -218,14 +232,14 @@ def sync_cudagraph_and_dp_padding(
 
     # With dead DP ranks (FT), the dead ranks' columns were dropped above:
     # dim 1 (per-rank) of these rows covers live ranks only.
-    num_tokens_across_dp = tensor[0]
-    cg_mode_across_dp = tensor[1]
-    uniform_token_counts_across_dp = tensor[2]
-    max_query_lens_across_dp = tensor[3]
-    allow_ubatching_across_dp = tensor[4]
-    num_reqs_across_dp = tensor[5]
-    allow_skip_drafts_across_dp = tensor[6]
-    packed = width >= 8 and bool(tensor[7].any())
+    num_tokens_across_dp = tensor[field.TOKENS]
+    cg_mode_across_dp = tensor[field.GRAPH_MODE]
+    uniform_token_counts_across_dp = tensor[field.UNIFORM_TOKENS]
+    max_query_lens_across_dp = tensor[field.MAX_QUERY_LEN]
+    allow_ubatching_across_dp = tensor[field.UBATCH]
+    num_reqs_across_dp = tensor[field.REQUESTS]
+    allow_skip_drafts_across_dp = tensor[field.SKIP_DRAFTS]
+    packed = width > field.PACKED and bool(tensor[field.PACKED].any())
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
 
     # If ranks disagree on the uniform token count, or its 0 (means None) set to None

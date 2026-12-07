@@ -184,32 +184,14 @@ class GroupHeadTPDecode(HeadTPDecode):
             self.used[dense_rows : dense_rows + heads].fill_(pos + 1)
 
         if self.plan_splits:
-            lengths = [r.position + 1 for r in rows] + [max(pos + 1, 1)]
-            active = [self.h if i != idx else 0 for i in range(len(rows))] + [
-                heads if n else 0
+            spans = [
+                (i * self.h, self.h, row.position + 1)
+                for i, row in enumerate(rows)
+                if i != idx
             ]
-            # Inactive physical rows have zero KV length and need one split.
-            live = [i for i, h in enumerate(active) if h]
-            plan = (
-                self.policy.splits(
-                    [lengths[i] for i in live],
-                    [active[i] for i in live],
-                    block_n=self.split_block_n,
-                    sms=self.sms,
-                    limit=self.limit,
-                    rank=self.rank,
-                    step=self.step,
-                )
-                if live
-                else []
-            )
-            splits = [1] * (dense_rows + self.shard_slots)
-            for i, count in zip(live, plan, strict=True):
-                if not 1 <= count <= self.limit:
-                    raise ValueError("invalid Head-TP split count")
-                start = dense_rows if i == len(rows) else i * self.h
-                splits[start : start + active[i]] = [count] * active[i]
-            async_tensor_h2d(splits, out=self.splits[: len(splits)])
+            if n:
+                spans.append((dense_rows, heads, pos + 1))
+            self.stage_split_spans(spans, dense_rows + self.shard_slots)
         self.prepare_decode_metadata(b, return_row=idx)
 
     def write_decode_kv(self, k, v, cache, slots):

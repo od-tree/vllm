@@ -1,9 +1,60 @@
 """CPU tile planner shared by paged GQA decode backends and benchmarks."""
 
+from dataclasses import dataclass
+
 HEAD_TP_SPLIT_CAP = 16
 # row_splits is int8 and the FA2 combine is compiled up to 128 partials.
 HEAD_TP_SPLIT_LIMIT = 127
 FA3_EXPLICIT_SPLIT_LIMIT = 128
+
+
+@dataclass(frozen=True)
+class PackedFlashLayout:
+    page_size: int
+    tile_tokens: int
+    split_limit: int
+    fa3_scheduler_metadata: bool
+    fa4_explicit_splits: bool
+
+    @property
+    def plan_splits(self) -> bool:
+        return self.fa3_scheduler_metadata or (
+            self.fa4_explicit_splits and self.split_limit > 1
+        )
+
+
+def packed_flash_layout(
+    version: int,
+    head_dim: int,
+    allocator_page: int,
+    split_limit: int,
+    *,
+    fa4_page_size: int | None = None,
+    fa4_split_config: tuple[int, int, int] | None = None,
+) -> PackedFlashLayout:
+    """Resolve packed kernel page geometry and row-split capabilities."""
+    if version not in (2, 3, 4):
+        raise ValueError("head_tp requires an available FlashAttention version")
+    page = fa4_page_size or allocator_page
+    if allocator_page % page:
+        raise ValueError("attention kernel pages must divide the allocator page")
+    if version == 3:
+        if not 1 <= split_limit <= FA3_EXPLICIT_SPLIT_LIMIT:
+            raise ValueError("head_tp.max_splits must be in [1,128]")
+        # SM90 BF16 non-local paged forward (tile_size_fwd_sm90).
+        return PackedFlashLayout(
+            page, 80 if head_dim == 256 else 128, split_limit, True, False
+        )
+    if version == 4 and fa4_split_config is not None:
+        tile, page_multiple, limit = fa4_split_config
+        if page % page_multiple == 0:
+            capped = min(split_limit, limit)
+            if not 1 <= capped <= FA3_EXPLICIT_SPLIT_LIMIT:
+                raise ValueError("head_tp.max_splits must be in [1,128]")
+            return PackedFlashLayout(page, tile, capped, False, True)
+    return PackedFlashLayout(
+        page, flash_attn_split_kv_block_tokens(head_dim), 1, False, False
+    )
 
 
 def flash_attn_split_kv_block_tokens(head_size: int) -> int:

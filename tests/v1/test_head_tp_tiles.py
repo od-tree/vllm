@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pytest
+
+from vllm.v1.decode_tiles import packed_flash_layout
 from vllm.v1.head_tp import (
     HeadTPStep,
     build_head_tp_tile_plan,
@@ -11,6 +14,24 @@ from vllm.v1.head_tp import (
 
 def _unpack(tile: int) -> tuple[int, int, int]:
     return tile & 0xFFFF, (tile >> 16) & 0xFF, (tile >> 24) & 0xFF
+
+
+def test_packed_flash_layout_preserves_backend_limits():
+    fa2 = packed_flash_layout(2, 256, 1280, 64)
+    assert (fa2.page_size, fa2.tile_tokens, fa2.split_limit) == (1280, 64, 1)
+    assert not fa2.plan_splits
+    fa3 = packed_flash_layout(3, 256, 1280, 64)
+    assert (fa3.tile_tokens, fa3.split_limit, fa3.fa3_scheduler_metadata) == (
+        80, 64, True
+    )
+    fa4 = packed_flash_layout(4, 256, 1280, 64, fa4_split_config=(128, 128, 32))
+    assert (fa4.page_size, fa4.split_limit, fa4.fa4_explicit_splits) == (
+        1280, 32, True
+    )
+    unpatched = packed_flash_layout(4, 256, 1280, 64, fa4_page_size=128)
+    assert unpatched.page_size == 128 and not unpatched.plan_splits
+    with pytest.raises(ValueError, match="kernel pages"):
+        packed_flash_layout(4, 256, 192, 64, fa4_page_size=128)
 
 
 def test_long_rows_are_split_ahead_of_short_rows():

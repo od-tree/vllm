@@ -17,6 +17,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1 import head_tp_profile as profile
 from vllm.v1.attention.backends.fa_utils import FA4_HD256_PAGE_SIZE
 from vllm.v1.attention.backends.fa4_paged_kv import expand_head_pages
+from vllm.v1.decode_tiles import packed_flash_layout
 from vllm.v1.head_tp import DecodePolicy as DecodePolicy
 from vllm.v1.head_tp import DecodeRow as DecodeRow
 from vllm.v1.head_tp_config import HeadTPConfig
@@ -203,34 +204,32 @@ class HeadTPDecode:
                 head_size=self.d, head_size_v=self.d, supports_fa4_hd256=True
             )
         self.fa_version = fa_version
-        if self.fa_version not in (2, 3, 4):
-            raise ValueError("head_tp requires an available FlashAttention version")
-        self.kernel_page_size = self.block
-        self.fa4_explicit_splits = False
+        fa4_page_size = None
+        fa4_split_config = None
         if self.fa_version == 4 and major == 10:
             from vllm.vllm_flash_attn.flash_attn_interface import fa4_head_tp_splits
 
-            self.fa4_explicit_splits = fa4_head_tp_splits()
-            if self.d == 256 and not self.fa4_explicit_splits:
-                self.kernel_page_size = FA4_HD256_PAGE_SIZE
-        if self.block % self.kernel_page_size:
-            raise ValueError("attention kernel pages must divide the allocator page")
-        # SM90 BF16 non-local, paged FA3 split planning (tile_size_fwd_sm90).
-        self.split_block_n = 80 if self.d == 256 else 128
-        self.limit = split_limit if self.fa_version == 3 else 1
-        if self.fa4_explicit_splits:
-            from vllm.vllm_flash_attn.cute.config import SWAPAB
+            if fa4_head_tp_splits():
+                from vllm.vllm_flash_attn.cute.config import SWAPAB
 
-            if self.kernel_page_size % SWAPAB.page_multiple == 0:
-                self.split_block_n = SWAPAB.tile_n
-                self.limit = min(split_limit, SWAPAB.max_splits)
-            else:
-                self.fa4_explicit_splits = False
-        self.plan_splits = self.fa_version == 3 or (
-            self.fa4_explicit_splits and self.limit > 1
+                fa4_split_config = (
+                    SWAPAB.tile_n, SWAPAB.page_multiple, SWAPAB.max_splits
+                )
+            elif self.d == 256:
+                fa4_page_size = FA4_HD256_PAGE_SIZE
+        flash = packed_flash_layout(
+            self.fa_version,
+            self.d,
+            self.block,
+            split_limit,
+            fa4_page_size=fa4_page_size,
+            fa4_split_config=fa4_split_config,
         )
-        if not 1 <= self.limit <= 128:
-            raise ValueError("head_tp.max_splits must be in [1,128]")
+        self.kernel_page_size = flash.page_size
+        self.split_block_n = flash.tile_tokens
+        self.limit = flash.split_limit
+        self.fa4_explicit_splits = flash.fa4_explicit_splits
+        self.plan_splits = flash.plan_splits
         self.policy = policy
         self.sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         self.enabled = False
@@ -266,7 +265,7 @@ class HeadTPDecode:
         rounded = cdiv(rows, 4) * 4
         self.metadata_buffer = (
             self.used.new_empty(rounded * (1 + int(self.limit > 1)) + 1)
-            if self.fa_version == 3
+            if flash.fa3_scheduler_metadata
             else None
         )
         self.scheduler_metadata = None
@@ -480,19 +479,7 @@ class HeadTPDecode:
         heads = [self.half if i == idx else self.h for i in range(len(rows))] + [
             self.half
         ]
-        counts = self.policy.splits(
-            lengths,
-            heads,
-            block_n=self.split_block_n,
-            sms=self.sms,
-            limit=self.limit,
-            rank=self.rank,
-            step=self.step,
-        )
-        if len(counts) != len(lengths) or any(
-            not isinstance(n, Integral) or not 1 <= n <= self.limit for n in counts
-        ):
-            raise ValueError("head_tp policy returned invalid split counts")
+        counts = self.split_counts(lengths, heads)
         splits = [n for n in counts[:-1] for _ in range(self.h)]
         splits += [1] * ((b - len(rows)) * self.h) + [counts[-1]] * self.half
         stamp = profile.finish("split_plan", self.rank, stamp)
@@ -501,6 +488,34 @@ class HeadTPDecode:
         stamp = profile.finish("split_upload", self.rank, stamp)
         self.prepare_decode_metadata(b, return_row=idx)
         profile.finish("decode_metadata", self.rank, stamp)
+
+    def split_counts(self, lengths: list[int], heads: list[int]) -> tuple[int, ...]:
+        counts = tuple(self.policy.splits(
+            lengths,
+            heads,
+            block_n=self.split_block_n,
+            sms=self.sms,
+            limit=self.limit,
+            rank=self.rank,
+            step=self.step,
+        ))
+        if len(counts) != len(lengths) or any(
+            not isinstance(n, Integral) or not 1 <= n <= self.limit for n in counts
+        ):
+            raise ValueError("head_tp policy returned invalid split counts")
+        return counts
+
+    def stage_split_spans(self, spans: list[tuple[int, int, int]], total: int) -> None:
+        if not self.plan_splits:
+            return
+        splits = [1] * total
+        if spans:
+            counts = self.split_counts(
+                [length for _, _, length in spans], [heads for _, heads, _ in spans]
+            )
+            for (start, heads, _), count in zip(spans, counts, strict=True):
+                splits[start : start + heads] = [count] * heads
+        async_tensor_h2d(splits, out=self.splits[:total])
 
     def prepare_decode_metadata(self, batch_size, *, return_row=None):
         """Stage one rank-local FA3 launch plan before executing any layer."""

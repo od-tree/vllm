@@ -2,7 +2,6 @@
 """Batch independent packed leases into the same pair of per-layer exchanges."""
 
 from dataclasses import dataclass
-from numbers import Integral
 
 import torch
 
@@ -190,23 +189,7 @@ class BatchedHeadTPDecode(HeadTPDecode):
                 sum(heads * length for _, heads, length in spans[dense_spans:]),
                 len(active),
             )
-        if self.plan_splits:
-            splits = [1] * total
-            if spans:
-                plan = self.policy.splits(
-                    [length for _, _, length in spans],
-                    [n for _, n, _ in spans],
-                    block_n=self.split_block_n,
-                    sms=self.sms,
-                    limit=self.limit,
-                    rank=self.rank,
-                    step=self.step,
-                )
-                for (start, n, _), count in zip(spans, plan, strict=True):
-                    if not isinstance(count, Integral) or not 1 <= count <= self.limit:
-                        raise ValueError("invalid packed batch split count")
-                    splits[start : start + n] = [count] * n
-            async_tensor_h2d(splits, out=self.splits[:total])
+        self.stage_split_spans(spans, total)
         self.prepare_decode_metadata(b)
 
     def write_decode_kv(self, k, v, cache, slots):
