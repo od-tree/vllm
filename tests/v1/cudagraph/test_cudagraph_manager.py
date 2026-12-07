@@ -21,7 +21,8 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.dp_utils import DecodePlanWindow, dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.head_tp_decode import DecodePolicy, HeadTPDecode
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
@@ -78,7 +79,28 @@ def test_head_tp_captures_separate_native_and_packed_keys(monkeypatch):
         decode_query_len=1,
     )
     (native,) = manager._capture_descs[CUDAGraphMode.FULL]
-    manager.configure_head_tp(object())
+    with (
+        patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=108),
+        ),
+    ):
+        decode = HeadTPDecode(
+            [torch.empty(2, 2, 16, 256, dtype=torch.bfloat16)],
+            4,
+            32,
+            4,
+            32,
+            1,
+            DecodePolicy({}),
+            0,
+            None,
+            None,
+            fa_version=3,
+        )
+    manager.configure_head_tp(decode)
     assert manager._capture_descs[CUDAGraphMode.FULL] == [
         native,
         native.for_packed_decode(),
@@ -135,6 +157,50 @@ def test_head_tp_captures_separate_native_and_packed_keys(monkeypatch):
         assert sync.packed_routes == ((-1, 0), peer)
         assert desc in manager.graphs
 
+    window = DecodePlanWindow(3)
+    # Exercise refresh, native reuse and expiry, a remote-only route change,
+    # packed advancement, and local layout invalidation with unchanged shape.
+    next_peer = (-1, 0)
+    for peer, invalidate in (
+        ((-1, 0), False),
+        ((-1, 0), False),
+        ((-1, 0), False),
+        ((-1, 0), False),
+        ((109042, 1), False),
+        ((109043, 1), False),
+        ((109044, 1), True),
+    ):
+        if invalidate:
+            window.invalidate_layout()
+
+        def add_peer(tensor, peer=peer, next_peer=next_peer):
+            if tensor.ndim == 1:
+                tensor.add_(int(peer == next_peer))
+            else:
+                tensor[:, 1] = tensor[:, 0]
+                tensor[8, 1], tensor[7, 1] = peer
+
+        with patch.object(
+            dp_utils,
+            "get_dp_group",
+            return_value=SimpleNamespace(cpu_all_reduce_=add_peer),
+        ):
+            desc, sync = dispatch_cg_and_sync_dp(
+                manager, 1, 1, 1, 2, 0, packed_route=(-1, 0), decode_plan_window=window
+            )
+        assert sync is not None
+        assert sync.packed_routes == ((-1, 0), peer)
+        assert desc == (native.for_packed_decode() if peer[1] else native)
+        next_peer = (peer[0] + 1, 1) if peer[1] else peer
+    assert window.counts == {
+        "refresh": 4,
+        "native_reuse": 2,
+        "expired": 1,
+        "peer_veto": 1,
+        "packed_reuse": 1,
+        "layout_changed": 1,
+    }
+
 
 def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
     """FULL capture must set graph_pool_id before entering torch.cuda.graph().
@@ -188,6 +254,7 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
 
     with (
         patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
+        patch.object(gpu_cudagraph_utils, "current_stream", return_value=None),
         patch.object(gpu_cudagraph_utils, "get_offloader", lambda: fake_offloader),
         patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
         patch.object(

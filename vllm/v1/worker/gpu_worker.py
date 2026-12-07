@@ -1511,6 +1511,8 @@ class Worker(WorkerBase):
             backend.change_layout(
                 action, owner, req_id, packed, dense, position, members
             )
+        if runner.decode_plan_window is not None:
+            runner.decode_plan_window.invalidate_layout()
         if owner == runner.dp_rank and action in ("pack", "unpack"):
             index = runner.req_states.req_id_to_index.get(req_id)
             if index is not None:
@@ -1530,7 +1532,6 @@ class Worker(WorkerBase):
 
     def set_head_tp_idle_step(self, step: Any) -> None:
         """Give an idle worker the step the scheduler just gathered."""
-
         self.model_runner._head_tp_idle_step = step
 
     def execute_dummy_batch(self) -> None:

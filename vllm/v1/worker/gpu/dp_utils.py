@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 
 import torch
@@ -46,6 +47,97 @@ class DPSyncState:
     skip_drafts: bool = False
     needs_packed_kv: bool = False
     packed_routes: tuple[tuple[int, int], ...] = ()
+    full_decode: bool = False
+
+
+@dataclass(frozen=True)
+class DecodeDispatch:
+    num_reqs: int
+    num_tokens: int
+    uniform_token_count: int | None
+    max_query_len: int | None
+    need_eager: bool
+    num_active_loras: int
+    allow_ubatching: bool
+    allow_skip_drafts: bool
+    needs_packed_kv: bool | None
+
+
+class DecodePlanWindow:
+    """Reuse a FULL single-token dispatch plan after a unanimous DP vote."""
+
+    def __init__(self, steps: int):
+        self.steps = steps
+        self.remaining = 0
+        self.plan: tuple[BatchExecutionDescriptor, DPSyncState] | None = None
+        self.local_dispatch: DecodeDispatch | None = None
+        self.vote = torch.zeros(1, dtype=torch.int32, device="cpu")
+        self.counts: Counter[str] = Counter()
+
+    def invalidate_layout(self) -> None:
+        # Keep the scheduled vote so ranks without this layout update enter
+        # the same collective before they refresh their plans.
+        self.local_dispatch = None
+
+    def reuse(
+        self,
+        dispatch: DecodeDispatch,
+        graph_manager: CudaGraphManager | None,
+        local_routes: tuple[tuple[int, int], ...],
+        dp_size: int,
+        dp_rank: int,
+    ) -> tuple[BatchExecutionDescriptor, DPSyncState] | None:
+        if self.remaining == 0:
+            if self.plan is not None:
+                self.counts["expired"] += 1
+            return None
+        assert self.plan is not None
+        desc, sync = self.plan
+        routes = tuple((pos + 1, n) if n else (pos, n) for pos, n in sync.packed_routes)
+        slots = len(local_routes)
+        expected = routes[dp_rank * slots : (dp_rank + 1) * slots]
+        if self.local_dispatch is None:
+            veto = "layout_changed"
+        elif dispatch.need_eager or dispatch.uniform_token_count != 1:
+            veto = "not_uniform_graph"
+        elif graph_manager is None or desc not in graph_manager.graphs:
+            veto = "graph_unavailable"
+        elif self.local_dispatch != dispatch:
+            veto = "dispatch_changed"
+        elif len(routes) != dp_size * slots or expected != local_routes:
+            veto = "route_changed"
+        else:
+            veto = None
+        self.vote.fill_(int(veto is None))
+        get_dp_group().cpu_all_reduce_(self.vote)
+        if int(self.vote.item()) != dp_size:
+            self.counts[veto or "peer_veto"] += 1
+            return None
+
+        self.remaining -= 1
+        self.counts["packed_reuse" if sync.needs_packed_kv else "native_reuse"] += 1
+        if routes != sync.packed_routes:
+            sync = replace(sync, packed_routes=routes)
+        self.plan = desc, sync
+        return self.plan
+
+    def remember(
+        self,
+        dispatch: DecodeDispatch,
+        desc: BatchExecutionDescriptor,
+        sync: DPSyncState | None,
+    ) -> None:
+        self.remaining = 0
+        self.plan = None
+        self.local_dispatch = None
+        if sync is not None and sync.full_decode:
+            self.plan = desc, sync
+            if desc.cg_mode == CUDAGraphMode.FULL:
+                self.local_dispatch = dispatch
+            self.remaining = self.steps - 1
+            self.counts["refresh"] += 1
+        else:
+            self.counts["ineligible"] += 1
 
 
 def sync_cudagraph_and_dp_padding(
@@ -65,6 +157,7 @@ def sync_cudagraph_and_dp_padding(
     needs_packed_kv: bool | None = None,
     packed_route: tuple[int, int] | None = None,
     packed_batch_routes: tuple[tuple[int, int], ...] = (),
+    track_decode_plan: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -274,6 +367,12 @@ def sync_cudagraph_and_dp_padding(
         skip_drafts=skip_drafts,
         needs_packed_kv=packed,
         packed_routes=routes,
+        full_decode=(
+            track_decode_plan
+            and synced_cg_mode == CUDAGraphMode.FULL
+            and synced_uniform_token_count == 1
+            and all(n in (0, 1) for _, n in routes)
+        ),
     )
 
 
@@ -295,6 +394,7 @@ def dispatch_cg_and_sync_dp(
     needs_packed_kv: bool | None = None,
     packed_route: tuple[int, int] | None = None,
     packed_batch_routes: tuple[tuple[int, int], ...] = (),
+    decode_plan_window: DecodePlanWindow | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -333,17 +433,40 @@ def dispatch_cg_and_sync_dp(
             disables the vote unless packed_route is supplied.
         packed_route: Scheduled (KV position, token count) on this rank.
             For packed deployments an idle rank contributes (-1, 0).
+        packed_batch_routes: One local route per packed lease slot.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        decode_plan_window: Optional bounded consensus-based reuse across
+            ordinary single-token decode steps in a fixed DP world.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
         dispatch to reuse. It is None when `dp_size` is 1 or no rank has work.
 
     """
+    local_dispatch = None
+    if decode_plan_window is not None and not should_skip_dp_coordination():
+        assert dp_size > 1 and dp_sync_state is None
+        local_dispatch = DecodeDispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            max_query_len,
+            need_eager,
+            num_active_loras,
+            allow_ubatching,
+            allow_skip_drafts,
+            needs_packed_kv,
+        )
+        routes = (packed_route,) if packed_route is not None else packed_batch_routes
+        if reused := decode_plan_window.reuse(
+            local_dispatch, cudagraph_manager, routes, dp_size, dp_rank
+        ):
+            return reused
+
     reuse_eager = dp_sync_state is not None and dp_sync_state.eager
 
     if need_eager or reuse_eager:
@@ -390,7 +513,7 @@ def dispatch_cg_and_sync_dp(
             )
         return batch_desc, dp_sync_state
 
-    return sync_cudagraph_and_dp_padding(
+    desc, sync = sync_cudagraph_and_dp_padding(
         cudagraph_manager,
         batch_desc,
         num_tokens,
@@ -407,4 +530,9 @@ def dispatch_cg_and_sync_dp(
         needs_packed_kv=needs_packed_kv,
         packed_route=packed_route,
         packed_batch_routes=packed_batch_routes,
+        track_decode_plan=local_dispatch is not None,
     )
+    if local_dispatch is not None:
+        assert decode_plan_window is not None
+        decode_plan_window.remember(local_dispatch, desc, sync)
+    return desc, sync

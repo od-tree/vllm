@@ -21,15 +21,12 @@ class KVWorkProfile:
 
     def __init__(self, rank: int):
         self.rank = rank
-        self.step = 0
         self.log = None
-
-    def note_dispatch(self):
-        self.step += 1
 
     def record(
         self,
         *,
+        dp_call,
         bucket,
         packed,
         dummy,
@@ -50,7 +47,7 @@ class KVWorkProfile:
             )
         record = dict(
             rank=self.rank,
-            step=self.step,
+            step=dp_call,
             stamp=perf_counter(),
             bucket=bucket,
             packed=packed,

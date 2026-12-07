@@ -3,6 +3,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import combinations
 from math import isfinite
 from typing import NamedTuple
 
@@ -203,11 +204,11 @@ class LoadAdmission:
             )
             if len(eligible) < width or (pinned is not None and pinned not in eligible):
                 continue
-            if pinned is None and width == 1:
-                peak = max(loads)
-                owner = min(
-                    eligible,
-                    key=lambda r: (max(peak, loads[r] + length), order[r]),
+            if width == 1:
+                owner = (
+                    pinned
+                    if pinned is not None
+                    else min(eligible, key=order.__getitem__)
                 )
                 group = [owner]
             elif pinned is None:
@@ -244,7 +245,7 @@ class LoadAdmission:
         required=False,
         preferred=(),
     ):
-        """Retain the uniform winner on ties. Unequal candidates keep owner order."""
+        """Compare layouts after choosing the first feasible DP owner per group."""
         members = ()
         if not forced or len(set(forced)) == 1:
             members = self.joint_group(
@@ -277,38 +278,55 @@ class LoadAdmission:
                 )
                 + (len(members) - 1) * self.tokens_per_us * self.overhead
             )
-        for counts in (forced,) if forced else layouts:
-            if len(set(counts)) == 1:
-                continue
-            pages = shard_pages(token_budget, block_size, counts)
-            weights = [length * n / sum(counts) for n in counts]
-            for owner in [pinned] if pinned is not None else owner_order:
-                if (
-                    not available[owner]
-                    or free_pages[owner] < pages[0]
-                    or 0 <= capacity[owner] < pages[0]
-                ):
-                    continue
-                helpers = [
-                    r
-                    for r in owner_order
-                    if r != owner
-                    and available[r]
-                    and free_pages[r] >= pages[1]
-                    and not 0 <= capacity[r] < pages[1]
-                ]
-                if not helpers:
-                    continue
-                helper = min(helpers, key=lambda r: (loads[r], r not in preferred))
-                peak = max(
-                    b + (weights[0] if r == owner else weights[1] if r == helper else 0)
-                    for r, b in enumerate(loads)
-                )
-                candidate = peak + self.tokens_per_us * (
-                    self.overhead + self.asymmetric_extra_us
-                )
-                if candidate < cost:
-                    cost, best = candidate, ((owner, helper), tuple(counts))
+        unequal = [
+            (
+                tuple(counts),
+                shard_pages(token_budget, block_size, counts),
+                length * counts[0] / sum(counts),
+                length * counts[1] / sum(counts),
+            )
+            for counts in ((forced,) if forced else layouts)
+            if len(set(counts)) > 1
+        ]
+        if not unequal:
+            return best
+        background_peak = max(loads)
+        overhead = self.tokens_per_us * (self.overhead + self.asymmetric_extra_us)
+        ranks = [r for r in owner_order if available[r]]
+        if pinned is None:
+            pairs = combinations(ranks, 2)
+        elif available[pinned]:
+            pairs = (
+                (pinned, r)
+                for r in sorted(ranks, key=lambda r: r not in preferred)
+                if r != pinned
+            )
+        else:
+            return best
+
+        for first, second in pairs:
+            orientations = ((first, second),)
+            if pinned is None:
+                orientations += ((second, first),)
+            for owner, helper in orientations:
+                feasible = False
+                for counts, pages, owner_work, helper_work in unequal:
+                    if any(
+                        free_pages[r] < n or 0 <= capacity[r] < n
+                        for r, n in zip((owner, helper), pages, strict=True)
+                    ):
+                        continue
+                    feasible = True
+                    peak = max(
+                        background_peak,
+                        loads[owner] + owner_work,
+                        loads[helper] + helper_work,
+                    )
+                    candidate = peak + overhead
+                    if candidate < cost:
+                        cost, best = candidate, ((owner, helper), counts)
+                if feasible:
+                    break
         return best
 
     def suggest(self, contexts, owner, length, remaining):

@@ -117,7 +117,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
-from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.dp_utils import (
+    DecodePlanWindow,
+    DPSyncState,
+    dispatch_cg_and_sync_dp,
+)
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.head_tp import (
@@ -332,6 +336,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing = StepTimingCollector()
         self.replay_profile = profile.ReplayProfile() if profile.DIRECTORY else None
+        self.profile_dp_call = 0
+        self.decode_plan_window: DecodePlanWindow | None = None
         self.kv_work_profile = (
             profile.KVWorkProfile(self.dp_rank)
             if profile.KV_DIRECTORY
@@ -844,13 +850,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
-        from vllm.v1.head_tp import decode_options
+        from vllm.v1.head_tp import decode_options, frontend_load_options
         from vllm.v1.worker.gpu.head_tp_decode import HeadTPDecode
 
         options = decode_options(self.vllm_config)
+        steps = options.get("decode_plan_window", 1) if options is not None else 1
+        if type(steps) is not int or steps < 1:
+            raise ValueError("head_tp.decode_plan_window must be a positive integer")
         self.head_tp_decode = (
             HeadTPDecode.from_runner(self, options) if options is not None else None
         )
+        if steps > 1:
+            if (
+                frontend_load_options(self.vllm_config) is None
+                or self.parallel_config.enable_fault_tolerance
+                or self.lora_config is not None
+            ):
+                raise ValueError(
+                    "head_tp.decode_plan_window requires internal load admission "
+                    "without fault tolerance or LoRA"
+                )
+            self.decode_plan_window = DecodePlanWindow(steps)
+        else:
+            self.decode_plan_window = None
         self.cudagraph_manager.configure_head_tp(self.head_tp_decode)
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         if is_profiling:
@@ -1940,6 +1962,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_skip_drafts=scheduler_output.skip_drafts,
             packed_route=packed_route,
             packed_batch_routes=packed_batch_routes,
+            decode_plan_window=self.decode_plan_window,
         )
 
         if decode is not None and decode.asymmetric_backend is not None:
@@ -1952,8 +1975,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         profile.finish("dispatch", self.dp_rank, stamp)
         kv_profile = self.kv_work_profile if dp_sync_state is not None else None
-        if kv_profile is not None:
-            kv_profile.note_dispatch()
+        dp_call = None
+        if dp_sync_state is not None and (
+            kv_profile is not None or self.replay_profile is not None
+        ):
+            self.profile_dp_call += 1
+            dp_call = self.profile_dp_call
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2249,6 +2276,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dense = (int(lengths.sum(dtype=np.int64)) + rows) * decode.h
                     sharded = active = 0
                 kv_profile.record(
+                    dp_call=dp_call,
                     bucket=batch_desc.num_tokens,
                     packed=decode.enabled,
                     dummy=dummy_run,
@@ -2269,7 +2297,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch,
                     self.dp_rank,
                     dummy_run,
-                    dp_call=kv_profile.step if kv_profile is not None else None,
+                    dp_call=dp_call,
                 )
         else:
             # For piecewise and eager mode, just call model().
@@ -2643,6 +2671,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.replay_profile.drain(self.dp_rank)
         if self.kv_work_profile is not None:
             self.kv_work_profile.close()
+        if self.decode_plan_window is not None:
+            logger.info(
+                "Request-level TP decode plan counts (DP rank %d): %s",
+                self.dp_rank,
+                dict(self.decode_plan_window.counts),
+            )
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
             # https://github.com/ROCm/rocm-systems/issues/13018

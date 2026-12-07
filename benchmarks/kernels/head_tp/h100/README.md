@@ -150,6 +150,16 @@ that the recovered stream matches the baseline, that one real preemption
 occurred, and that both packed leases were refilled. Omit the two probe
 flags for throughput measurements.
 
+### Measuring decode plan reuse
+
+Keep the replay plan, routing policy and packed slot limit fixed. Run the
+`head` arm with the same `HEADTP_ADDITIONAL_CONFIG` and vary only
+`head_tp.decode_plan_window` across 1, 2 and 4. Use a fresh result directory
+for each arm. Compare TTFT, TPOT, token output gaps and the per-rank plan
+counts printed at worker shutdown. Use `VLLM_HEAD_TP_PROFILE_DIR` in separate
+diagnostic runs to measure graph gaps. Do not install the older planning
+window wrapper when using the runner option.
+
 ### Replaying on B300
 
 Use the SM103 research build from the

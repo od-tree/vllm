@@ -217,7 +217,8 @@ def test_joint_pages_and_local_execution_while_helping():
         block_size=256,
         capacity=[3, 3],
     )
-    assert policy.joint_group([0, 50], 10, (1, 2), free_pages=[2, 2], **kwargs) == (0,)
+    assert policy.joint_group([0, 50], 10, (1, 2), free_pages=[2, 2], **kwargs) == (1,)
+    assert policy.joint_group([0, 50], 10, (1,), free_pages=[2, 1], **kwargs) == (0,)
     assert policy.joint_group([0, 50], 10, (1,), free_pages=[1, 2], **kwargs) == (1,)
     assert not policy.joint_group(
         [0, 50], 10, (2,), free_pages=[2, 2], required=True, **kwargs
@@ -269,6 +270,43 @@ def test_joint_equal_peak_keeps_native_queue_order_for_local_candidate():
         token_budget=10,
         block_size=256,
     ) == (1,)
+
+
+def test_joint_local_candidate_uses_native_order_even_with_different_kv_load():
+    policy = LoadAdmission({}, 1024)
+    assert policy.joint_group(
+        [100, 0],
+        10,
+        (1,),
+        pinned=None,
+        owner_order=(0, 1),
+        available=[False, True],
+        free_pages=[10, 10],
+        capacity=[10, 10],
+        token_budget=10,
+        block_size=256,
+    ) == (0,)
+
+
+def test_unequal_group_keeps_native_owner_when_both_orientations_fit():
+    policy = LoadAdmission({}, 1024)
+    params = dict(
+        layouts=(),
+        forced=(1, 3),
+        pinned=None,
+        owner_order=(1, 0),
+        available=[True, True],
+        capacity=[-1, -1],
+        token_budget=1025,
+        block_size=256,
+        required=True,
+    )
+    assert policy.head_placement(
+        [100_000, 0], 200_000, (2,), free_pages=[4, 4], **params
+    ) == ((1, 0), (1, 3))
+    assert policy.head_placement(
+        [100_000, 0], 200_000, (2,), free_pages=[2, 4], **params
+    ) == ((0, 1), (1, 3))
 
 
 def test_unequal_head_cost_and_capacity():
@@ -399,7 +437,7 @@ def test_unequal_group_selection_matches_feasible_head_assignments():
                 predicted[rank] += length * heads / 4
             return max(predicted) + 20 * (len(group) - 1)
 
-        feasible = []
+        feasible = {}
         for counts in ((4,), (2, 2), (1, 3), (3, 1), (1, 1, 1, 1)):
             for group in permutations(range(world), len(counts)):
                 if pinned is not None and group[0] != pinned:
@@ -410,12 +448,17 @@ def test_unequal_group_selection_matches_feasible_head_assignments():
                     free[r] >= p
                     for r, p in zip(group, shard_pages(budget, block, counts))
                 ):
-                    feasible.append(score(group, counts, loads, length))
+                    key = (
+                        () if len(group) == 1 else tuple(sorted(group)),
+                        len(set(counts)) > 1,
+                    )
+                    ranked = (group[0], score(group, counts, loads, length))
+                    feasible[key] = min(feasible.get(key, ranked), ranked)
         group, counts = layout
         if feasible:
             assert score(
                 group, counts or (4 // len(group),) * len(group), loads, length
-            ) == min(feasible)
+            ) == min(cost for _, cost in feasible.values())
         else:
             assert not group
 

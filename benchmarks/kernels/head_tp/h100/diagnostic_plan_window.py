@@ -25,6 +25,8 @@ class DiagnosticWindow:
     def dispatch(self, *args, request_ids, **kwargs):
         if _WINDOW == 1:
             return dispatch_cg_and_sync_dp(*args, **kwargs)
+        if kwargs.get("decode_plan_window") is not None:
+            raise ValueError("Use either the diagnostic window or the runner window")
         _, num_reqs, num_tokens, count, world, rank = args
         self.calls += 1
         if self.calls % 256 == 0:

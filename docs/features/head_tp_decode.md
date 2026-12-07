@@ -271,13 +271,14 @@ The `head_tp.admission` option controls placement:
 
 Internal load admission defaults to `head_tp.routing="joint"`. At each new
 request arrival the frontend chooses the owner and layout together, before
-sending the request to an engine. It evaluates local execution on all eligible
-ranks, the configured widths, and any enabled unequal layouts. The estimated
-critical load is the largest rank demand after placement plus the configured
-width penalty. At a fixed uniform width, the lightest feasible ranks form the
-group and native queue ordering selects its owner. Equal local costs also use
-native queue ordering. An explicit DP rank or existing streaming session keeps
-its owner. Ordinary local work can run on a rank helping a packed lease.
+sending the request to an engine. It compares a local candidate, the configured
+widths, and any enabled unequal layouts. The local candidate uses the first
+rank that fits in native DP order. At a fixed uniform
+width, the lightest feasible ranks form the group. For each unequal pair,
+compare the enabled layouts on the first feasible owner in native DP order.
+The score compares the largest rank demand after placement, plus the configured
+width penalty. An explicit DP rank or existing streaming session keeps its
+owner. Ordinary local work can run on a rank helping a packed lease.
 
 If the frontend cannot execute any candidate immediately, an unpinned request
 that can eventually fit locally waits at an owner with the smallest KV page
@@ -293,7 +294,7 @@ are revisioned per owner. At the existing wave boundary, the engines confirm
 the proposed members and head counts if the required slots and pages are still
 available. If concurrent arrivals changed feasibility, the engines can choose
 different helpers while retaining the owner and respecting required widths.
-No new collective is added to a steady decode step.
+The layout handshake runs at a DP wave boundary.
 
 `routing="owner_first"` keeps the native owner policy and scores local
 execution, the enabled widths, and any enabled unequal layouts for each new
@@ -304,6 +305,20 @@ dispatches through the original policy. Frontend page forecasts use the
 attention page size reported by the engines, including on hybrid models.
 `"route_reservations":false` disables the frontend's provisional demand
 charges for ablation. Keep the scheduling, graph and FA settings matched.
+
+### Reuse DP graph agreement across decode steps
+
+Set `head_tp.decode_plan_window` to 2 or 4 with internal `admission="load"`
+to try bounded graph plan reuse. The default is 1, which performs the full
+agreement every step. This option requires a fixed DP world without fault
+tolerance or LoRA. For ordinary and packed FULL single-token decode, a full
+agreement can cover up to the configured number of dispatches. Each reuse
+requires a unanimous one-integer CPU DP vote. A changed dispatch shape, a
+layout update, or a packed route that fails to advance triggers a full
+agreement. The scheduler still admits requests each step and publishes
+individual tokens. Each worker logs native and packed reuse counts and
+rejection reasons at shutdown. Use the same workload with window 1 to measure
+the savings and the cost of unsuccessful votes.
 
 The native scheduler passes local prefills through and holds proposed or
 capacity-mandated requests before allocating their first KV slots. The engine
