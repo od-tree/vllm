@@ -13,6 +13,63 @@ import torch
 from vllm import envs
 
 DIRECTORY = envs.VLLM_HEAD_TP_PROFILE_DIR
+KV_DIRECTORY = envs.VLLM_HEAD_TP_KV_PROFILE_DIR
+
+
+class KVWorkProfile:
+    """Buffer host-side KV demand records keyed by synchronized dispatch."""
+
+    def __init__(self, rank: int):
+        self.rank = rank
+        self.step = 0
+        self.log = None
+
+    def note_dispatch(self):
+        self.step += 1
+
+    def record(
+        self,
+        *,
+        bucket,
+        packed,
+        dummy,
+        rows,
+        tokens,
+        dense,
+        sharded,
+        active_packed,
+        dp_num_reqs,
+        packed_routes,
+    ):
+        if self.log is None:
+            assert KV_DIRECTORY is not None
+            path = Path(KV_DIRECTORY)
+            path.mkdir(parents=True, exist_ok=True)
+            self.log = (path / f"kv-work-rank-{self.rank}.jsonl").open(
+                "x", buffering=256 * 1024
+            )
+        record = dict(
+            rank=self.rank,
+            step=self.step,
+            stamp=perf_counter(),
+            bucket=bucket,
+            packed=packed,
+            dummy=dummy,
+            rows=rows,
+            scheduled_tokens=tokens,
+            dense_kv_head_tokens=dense,
+            sharded_kv_head_tokens=sharded,
+            active_packed_requests=active_packed,
+            dp_num_reqs=dp_num_reqs,
+            packed_routes=packed_routes if packed else (),
+        )
+        self.log.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    def close(self):
+        if self.log is not None:
+            self.log.close()
+            assert KV_DIRECTORY is not None
+            (Path(KV_DIRECTORY) / f"kv-work-rank-{self.rank}.done").touch()
 
 
 @lru_cache
@@ -53,11 +110,18 @@ class ReplayProfile:
             stamp, start_event, end_event, previous, fields = self.pending.popleft()
             _write(rank, "replay", stamp, start_event.elapsed_time(end_event), **fields)
             if previous is not None:
-                _write(rank, "replay_gap", stamp, previous.elapsed_time(start_event))
+                _write(
+                    rank,
+                    "replay_gap",
+                    stamp,
+                    previous.elapsed_time(start_event),
+                    dp_call=fields.get("dp_call"),
+                )
 
-    def replay(self, manager, desc, batch, rank, dummy):
+    def replay(self, manager, desc, batch, rank, dummy, *, dp_call=None):
         self.drain(rank)
         fields = dict(
+            dp_call=dp_call,
             bucket=desc.num_tokens,
             packed=desc.packed_heads,
             asymmetric_graph=desc.asymmetric_heads,

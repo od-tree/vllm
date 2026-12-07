@@ -32,12 +32,20 @@ def stable_runs(replays, requests, packed, bucket, start, end):
     runs = []
     active = []
     previous_lengths = []
+    previous_dispatch = None
     for r in replays:
         lengths = sorted(r["lengths"])
-        if active and lengths != [n + 1 for n in previous_lengths]:
+        dispatch = r.get("dp_call")
+        dispatch_gap = (
+            dispatch is not None
+            and previous_dispatch is not None
+            and dispatch != previous_dispatch + 1
+        )
+        if active and (dispatch_gap or lengths != [n + 1 for n in previous_lengths]):
             runs.append(active)
             active = []
         previous_lengths = lengths
+        previous_dispatch = dispatch
         if (
             start <= r["start"] <= end
             and r["bucket"] == bucket
@@ -69,7 +77,7 @@ def summarize(events, client, packed, min_steps):
         (max(a[1], b[1]), min(a[-2], b[-2]))
         for a in by_rank[0]
         for b in by_rank[1]
-        if min(len(a), len(b)) >= 4
+        if min(len(a), len(b)) >= 4 and max(a[1], b[1]) < min(a[-2], b[-2])
     ]
     if not overlaps:
         raise ValueError(f"No matching two-rank batch in repetition {client['rep']}")

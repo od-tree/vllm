@@ -1,8 +1,10 @@
-# Head-TP decode planning diagnostic
+<a id="head-tp-decode-planning-diagnostic"></a>
+
+# Request-level TP decode planning diagnostic
 
 Run this diagnostic in a disposable vLLM benchmark checkout with two data
-parallel workers and packed Head-TP enabled. Install the wrapper before starting
-the engine.
+parallel workers and packed request-level TP enabled. Install the wrapper
+before starting the engine.
 
 ```bash
 uv run python benchmarks/kernels/head_tp/h100/install_headtp_plan_window.py \

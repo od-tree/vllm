@@ -1,4 +1,6 @@
-# Request-level Head-TP for Qwen3 MoE
+<a id="request-level-head-tp-for-qwen3-moe"></a>
+
+# Request-level TP for Qwen3 MoE
 
 The V2 runner can split one request's GQA heads across a group of DP workers
 from the first prefill chunk through decode. QKV projection, rotary embedding
@@ -31,7 +33,7 @@ bash benchmarks/kernels/head_tp/rent_h100.sh OFFER_ID --bid_price PRICE
 ```
 
 Verify NVLink and bidirectional CUDA P2P before starting the benchmark. The
-current DP and Head-TP forks' validated wheel and native extensions use
+current DP and request-level TP forks' validated wheel and native extensions use
 PyTorch 2.14 / CUDA 13.0. For a three-way comparison, provision that runtime
 separately on the retained disk and reuse it on subsequent runs. Check the
 additional downloads before installing a fresh runtime. Development runs
@@ -84,7 +86,7 @@ Build the fork from source with `VLLM_HEAD_TP_FA4=1` on a CUDA 13
 environment that targets SM103 or its CUDA architecture family. This selects
 the pinned SwapAB FA4 source and applies the research patch. Use
 `--attention-backend FLASH_ATTN --attention-config '{"flash_attn_version":4}'`
-and `VLLM_KV_CACHE_LAYOUT=LBHNC` in the DP2, static TP2, and Head-TP runs.
+and `VLLM_KV_CACHE_LAYOUT=LBHNC` in the DP2, static TP2, and request-level TP runs.
 Use the same FA4 build for all three. Check the resolved backend and runtime
 kernel in each arm.
 
@@ -338,7 +340,7 @@ This models decode and KV movement; it does not predict prefill service time.
 Chunked-prefill pinning and capacity-mandated splits take precedence in every
 mode. Quantify the selector with matched native, local, longest and load runs.
 
-When head-TP is enabled, the V2 runner captures native and packed versions
+When request-level TP is enabled, the V2 runner captures native and packed versions
 of each uniform single-token FULL graph bucket. The existing DP padding
 handshake carries the packed owner's starting KV position and scheduled token
 count from the native scheduler output. A positive count from either owner
@@ -346,8 +348,9 @@ selects the packed path on both ranks (including a dummy helper) and supplies
 the peer route for that step. The load and local admission policies exchange
 candidate and lease capacity data together before native KV allocation.
 With no votes the runner uses native attention and KV writes, skipping
-head-TP staging and its two per-layer exchanges. The enabled scheduler still
-coordinates layouts on the host and the second graph uses extra capture memory.
+request-level TP staging and its two per-layer exchanges. The enabled scheduler
+still coordinates layouts on the host and the second graph uses extra capture
+memory.
 
 For a 4K-context functional smoke test use the same 3067-token request with
 native DP, `admission=local`, and `admission=load`. For the load-policy run set
@@ -355,7 +358,7 @@ native DP, `admission=local`, and `admission=load`. For the load-policy run set
 this length. Use the native run as the reference for `check_serving.py`.
 These smoke-test coefficients are only for exercising the branch. For latency
 comparisons match the backend, tile, scheduling setting, graph sizes and trace
-across native DP and Head-TP. In the dual H100 harness set
+across native DP and request-level TP. In the dual H100 harness set
 `HEADTP_ASYNC_SCHEDULING=1` for the asynchronous pair or `0` for the
 synchronous pair (the harness default).
 
@@ -517,7 +520,7 @@ on the native server, then repeat on the enabled server with
 concurrent requests, idle partners and a 256-token page crossing.
 
 For a constrained-pool test use B=256, model length 4096 and
-`--num-gpu-blocks-override 9` on the head-TP server (eight usable blocks
+`--num-gpu-blocks-override 9` on the request-level TP server (eight usable blocks
 per worker). Run the comparison with `--prompt-length 3067` against an
 ordinary DPA reference with sufficient cache. Dense KV needs 12 blocks for
 the prompt; packed KV needs six per GPU.
@@ -643,7 +646,7 @@ processes so the upstream communication buffers belong to one graph shape.
 
 ```bash
 script=benchmarks/kernels/head_tp/bench_two_rank_attention.py
-out=benchmarks/kernels/head_tp/results/two-rank
+out=local_research/test-results/compat/kernels/two-rank
 for load in smoke idle light busy; do
   for method in dp nanocp headtp; do
     torchrun --standalone --nproc-per-node=2 "$script" \
@@ -659,7 +662,7 @@ All methods use the same BF16 Q/K/V, request owners, page size 256, and
 two KV heads of the shared request. Place the full-head background requests
 in descending length order on the side with fewer background tokens, giving
 the helper the first request on a tie. DP and NanoCP use the same initial
-owners as head-TP.
+owners as request-level TP.
 
 | Case | Original rank 0 batch | Original rank 1 batch |
 |---|---|---|
@@ -676,41 +679,43 @@ the logical-input hashes are preserved across the placement change.
 DP keeps each owner's original batch and uses native FA3 auto. NanoCP runs
 the upstream GQA operator with its published FA3 and Q/O/LSE IPC exchanges,
 splitting the long prefix at a page boundary. It uses separate NHD caches.
-Head-TP uses the serving worker with packed LBHNC pages, `tile=work`, and
+Request-level TP uses the serving worker with packed LBHNC pages, `tile=work`, and
 `max_splits=64`. DP and NanoCP write ordinary rows with vLLM's KV write
-kernel. Head-TP uses the serving worker's combined ordinary/packed KV writer.
+kernel. Request-level TP uses the serving worker's combined ordinary/packed KV writer.
 
 The GPU interval starts after a common NCCL start fence and includes the
 current token KV write, attention, required exchanges, output assembly and
 rank combine. The JSON reports the median of the paired per-sample maximum
 GPU times over both ranks. It also retains individual rank samples, host
 replay-and-sync latency including the fence, and per-stage CUDA events on
-a separate instrumented graph. Each layer consumes precomputed DP/head-TP
+a separate instrumented graph. Each layer consumes precomputed DP/request-level TP
 step metadata. Initial prefix placement, CPU step staging, projections and
 MoE are outside this interval. FP32 output checks cover every owner's rows
 before timing. A second replay changes Q and makes the newest KV token
 dominant for one Q head per KV group, including across the rank boundary.
 
-### Rank-local DP and head-TP attention on one Hopper
+<a id="rank-local-dp-and-head-tp-attention-on-one-hopper"></a>
+
+### Rank-local DP and request-level TP attention on one Hopper
 
 ```bash
 python benchmarks/kernels/head_tp/bench_single_rank_batch.py --case all \
-  --output benchmarks/kernels/head_tp/results/single-rank-batch.json
+  --output local_research/test-results/compat/kernels/single-rank-batch.json
 ```
 
 This compute-only comparison uses the two-rank benchmark's cases, seed and
 input hash. For native DP, each rank runs full-head FA3 on its own original
 requests. In the busy case both ranks run four 16,384-token requests, and the owner
 also runs the entire 141,698-token request. An idle DP helper
-has zero compute time and no graph samples. The head-TP owner and helper
+has zero compute time and no graph samples. The request-level TP owner and helper
 replay their production FA3 calls with packed KV, ordinary local requests
 and inactive virtual rows. The same GPU runs all active graphs in rotating
 order. Each graph uses prepared step metadata. Both local DP outputs and the
-reassembled head-TP output are checked against unpaged FP32 GQA.
+reassembled request-level TP output are checked against unpaged FP32 GQA.
 
 The JSON records per-path GPU and host samples, separate CUPTI kernel and
 stage times, and per-shard split counts. In each round, take the larger
-local GPU time independently for DP and head-TP. Their medians are
+local GPU time independently for DP and request-level TP. Their medians are
 `estimated_dp_us` and `estimated_sharded_us`. The median paired difference
 `dp_minus_sharded_us` estimates the compute time saved by splitting heads.
 Q routing, KV writes, NCCL and output assembly are outside the timed region.
@@ -748,6 +753,26 @@ Parent stages include their children, and both ranks may wait in the same
 collective. Compare per-rank durations and retain unprofiled runs for absolute
 performance claims.
 
+For the two-GPU `owner_first` 2/4-slot comparison, set
+`VLLM_HEAD_TP_KV_PROFILE_DIR` to a fresh local directory for each arm. Uniform
+single-token FULL decode records local and sharded KV head-token counts from
+CPU batch metadata and existing packed spans. Dummy helpers contribute their
+actual shard work. The worker buffers its records and flushes them on a clean
+server shutdown. The diagnostic adds no new collective or GPU readback.
+The count excludes padded rows and the masked dense copies of packed requests.
+It measures logical KV demand before tiling, rather than measured HBM traffic.
+
+```bash
+python benchmarks/kernels/head_tp/h100/summarize_kv_work.py \
+  "$VLLM_HEAD_TP_KV_PROFILE_DIR" --requests formal.jsonl --out kv-summary
+```
+
+Optional `--graph-profile "$VLLM_HEAD_TP_PROFILE_DIR"` joins CUDA event timings
+when that profiler was enabled in the same run. Run the replay client on the
+same host. With both profilers enabled, the step summary uses the dispatch
+sequence to exclude replay gaps that span a missing dispatch, including on an
+idle helper.
+
 On dual RTX 5090, the Qwen3-30B-A3B-Instruct-2507-FP8 random-weight
 `mixed4x2` run used a 109,042-token prompt plus three short requests on the
 owner and four short requests on the helper. The 5090 test checkout used
@@ -771,7 +796,7 @@ three native and load wall-time ranges overlapped.
 
 ### Fixed decode placement on two RTX 5090s
 
-On the same frozen `mixed4x2` requests and FA2 configuration, both Head-TP
+On the same frozen `mixed4x2` requests and FA2 configuration, both request-level TP
 versions packed the long request at position zero in every round. The following
 owner timings are means of three round means after one warmup, using the
 overlapping four-request decode batches on each rank (107–109 intervals per
@@ -781,8 +806,8 @@ per-request input and output token hashes matched native DP.
 | Mode | FULL replay (ms) | Replay gap (ms) | Step (ms) |
 | --- | ---: | ---: | ---: |
 | Native DP | 17.32 | 2.54 | 19.86 |
-| Head-TP with per-step reselection | 15.55 | 4.25 | 19.81 |
-| Head-TP with fixed decode placement | 15.54 | 3.81 | 19.35 |
+| Request-level TP with per-step reselection | 15.55 | 4.25 | 19.81 |
+| Request-level TP with fixed decode placement | 15.54 | 3.81 | 19.35 |
 
 The fixed-layout path took zero full admission snapshots in all three steady
 windows; the previous path took 107, 107 and 109. Engine coordination averaged
@@ -838,7 +863,7 @@ H100 comparison:
 ```bash
 python benchmarks/kernels/head_tp/bench_head_pages.py --device cuda:0 \
   --case all --head-indexed --decode-length 109102 \
-  --output benchmarks/kernels/head_tp/results/single-head-pages/h100.json
+  --output local_research/test-results/compat/kernels/single-head-pages/h100.json
 ```
 
 The benchmark checks current writes and chronological attention against FP32.

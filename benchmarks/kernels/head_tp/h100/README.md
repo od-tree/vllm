@@ -1,4 +1,6 @@
-# Dual H100 Head-TP benchmark
+<a id="dual-h100-head-tp-benchmark"></a>
+
+# Dual H100 request-level TP benchmark
 
 The image builds the vLLM and NanoCP environments before the GPU is rented.
 It includes pinned source revisions, the vLLM SM90a BF16/head-dim-128 FA3 build,
@@ -56,15 +58,15 @@ materializes Gated DeltaNet state. All vLLM modes initialize random weights.
 By default each engine chooses its own `max_num_seqs`. Set
 `HEADTP_MAX_NUM_SEQS` to pass an explicit limit to vLLM or NanoCP.
 To compare at a service-wide ceiling of eight requests, set
-`HEADTP_MAX_NUM_SEQS=4` for DP2 and request-level Head-TP and 8 for static TP2.
+`HEADTP_MAX_NUM_SEQS=4` for DP2 and request-level TP and 8 for static TP2.
 The per-engine token budget can be scaled the same way.
 
 Each invocation writes to a fresh directory under `/workspace/headtp/runs`.
 `HEADTP_ASYNC_SCHEDULING=1` selects native asynchronous scheduling for the
-`dp` and `head` arms. For Head-TP use a vLLM checkout with the asynchronous
+`dp` and `head` arms. For request-level TP use a vLLM checkout with the asynchronous
 packed lease boundary in the container (set the image build argument
 `VLLM_REF` to that revision). The original pinned revision retains a
-single in-flight batch for Head-TP. Use `HEADTP_ASYNC_SCHEDULING=0` for the
+single in-flight batch for request-level TP. Use `HEADTP_ASYNC_SCHEDULING=0` for the
 synchronous controls.
 `HEADTP_MAX_NUM_BATCHED_TOKENS` sets the per-engine vLLM step budget for
 `dp` and `head` (default 4096). Set it to 8192 to compare larger prefill
@@ -114,7 +116,7 @@ settings for each replay.
 
 Use a disposable copy of the Qwen3.5 runtime checkout. Run
 `python benchmarks/kernels/head_tp/h100/synthetic-adapt.py --repo /path/to/checkout`
-after applying the hybrid Head-TP changes. Launch the service with prefix
+after applying the hybrid request-level TP changes. Launch the service with prefix
 caching disabled and `DecodeBenchConnector` enabled. Use these
 `kv_connector_extra_config` fields for the controlled test.
 
@@ -130,9 +132,10 @@ After a request loses its KV pages, the fixture restores the same synthetic
 prefix of `num_prompt_tokens - 1` positions and the same initial GDN state.
 V2 computes the last prompt token and replays the already-generated token IDs
 at their original positions. Sampling resumes at the first new output
-position. Head-TP retires and reacquires the shared lease at a DP wave boundary.
+position. Request-level TP retires and reacquires the shared lease at a DP wave
+boundary.
 
-Run the probe against DP2, static TP2, and the local path of Head-TP.
+Run the probe against DP2, static TP2, and the local path of request-level TP.
 
 ```bash
 python benchmarks/kernels/head_tp/h100/check_synthetic_preemption.py \
@@ -140,7 +143,7 @@ python benchmarks/kernels/head_tp/h100/check_synthetic_preemption.py \
 ```
 
 Set `--block-size` to the observed
-attention page size. In the Head-TP service, set `min_context` above the probe's
+attention page size. In the request-level TP service, set `min_context` above the probe's
 prompt length to select the local path for the unforced request. Run the same
 command with `--packed` to force TP2 for both probe streams. The probe checks
 that the recovered stream matches the baseline, that one real preemption
@@ -150,10 +153,10 @@ flags for throughput measurements.
 ### Replaying on B300
 
 Use the SM103 research build from the
-[Head-TP feature guide](../../../../docs/features/head_tp_decode.md). Put
+[request-level TP feature guide](../../../../docs/features/head_tp_decode.md). Put
 the SM103 vLLM environment at `HEADTP_HOME/vllm-env` and select
 `HEADTP_FLASH_ATTN_VERSION=4`. `HEADTP_CUDAGRAPH_SIZES` accepts the comma-separated
-capture sizes. `HEADTP_ADDITIONAL_CONFIG` can specify the Head-TP policy and
+capture sizes. `HEADTP_ADDITIONAL_CONFIG` can specify the request-level TP policy and
 split cap for an ablation.
 
 Use the same `HEADTP_MOE_BACKEND` across the vLLM comparison arms. The FA4
@@ -166,7 +169,7 @@ in the model directory and set `MAX_CONTEXT=1010000` for the untruncated
 workload. Run the small cross-page and forced-preemption checks first.
 
 To reproduce the V2 DP synchronization setup used in the high-load Hopper
-experiments, apply `patches/v2-dp-nccl.patch` to the DP2 and Head-TP checkouts
+experiments, apply `patches/v2-dp-nccl.patch` to the DP2 and request-level TP checkouts
 and set `HEADTP_DP_NCCL=1`. Apply `patches/disable-legacy-exchange.patch`
 to the native DP2 comparison checkout. Record the physical page size,
 kernel page size, replay coverage, and any fallback on each run.

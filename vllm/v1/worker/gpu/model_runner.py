@@ -332,6 +332,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing = StepTimingCollector()
         self.replay_profile = profile.ReplayProfile() if profile.DIRECTORY else None
+        self.kv_work_profile = (
+            profile.KVWorkProfile(self.dp_rank)
+            if profile.KV_DIRECTORY
+            and self.dp_size == 2
+            and self.vllm_config.speculative_config is None
+            else None
+        )
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -1944,6 +1951,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc = batch_desc.for_packed_decode(asymmetric=True)
 
         profile.finish("dispatch", self.dp_rank, stamp)
+        kv_profile = self.kv_work_profile if dp_sync_state is not None else None
+        if kv_profile is not None:
+            kv_profile.note_dispatch()
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2224,6 +2234,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
+            if (
+                kv_profile is not None
+                and decode is not None
+                and decode.slot_limit in (2, 4)
+                and batch_desc.uniform_token_count == 1
+                and not is_profile
+            ):
+                rows = 0 if dummy_run else input_batch.num_reqs
+                if decode.enabled:
+                    dense, sharded, active = decode.kv_work
+                else:
+                    lengths = input_batch.num_computed_tokens_np[:rows]
+                    dense = (int(lengths.sum(dtype=np.int64)) + rows) * decode.h
+                    sharded = active = 0
+                kv_profile.record(
+                    bucket=batch_desc.num_tokens,
+                    packed=decode.enabled,
+                    dummy=dummy_run,
+                    rows=rows,
+                    tokens=0 if dummy_run else input_batch.num_tokens,
+                    dense=dense,
+                    sharded=sharded,
+                    active_packed=active,
+                    dp_num_reqs=dp_sync_state.num_reqs,
+                    packed_routes=dp_sync_state.packed_routes,
+                )
             if self.replay_profile is None:
                 model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
             else:
@@ -2233,6 +2269,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch,
                     self.dp_rank,
                     dummy_run,
+                    dp_call=kv_profile.step if kv_profile is not None else None,
                 )
         else:
             # For piecewise and eager mode, just call model().
@@ -2604,6 +2641,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         torch.accelerator.synchronize()
         if self.replay_profile is not None:
             self.replay_profile.drain(self.dp_rank)
+        if self.kv_work_profile is not None:
+            self.kv_work_profile.close()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
             # https://github.com/ROCm/rocm-systems/issues/13018

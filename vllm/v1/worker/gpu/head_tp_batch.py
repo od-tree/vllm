@@ -7,6 +7,7 @@ from numbers import Integral
 import torch
 
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1 import head_tp_profile as profile
 from vllm.v1.worker.gpu.head_tp_decode import HeadTPDecode
 from vllm.v1.worker.gpu.head_tp_group import shard_block_table
 
@@ -171,6 +172,7 @@ class BatchedHeadTPDecode(HeadTPDecode):
             for i, r in enumerate(rows)
             if i not in packed_rows
         ]
+        dense_spans = len(spans)
         for slot, shard in active:
             if shard.table is None:
                 continue
@@ -182,6 +184,12 @@ class BatchedHeadTPDecode(HeadTPDecode):
             self.write_offsets[start : start + n].fill_(pos % self.block)
             self.used[dense + start : dense + start + n].fill_(pos + 1)
             spans.append((dense + start, n, pos + 1))
+        if profile.KV_DIRECTORY:
+            self.kv_work = (
+                sum(heads * length for _, heads, length in spans[:dense_spans]),
+                sum(heads * length for _, heads, length in spans[dense_spans:]),
+                len(active),
+            )
         if self.plan_splits:
             splits = [1] * total
             if spans:
