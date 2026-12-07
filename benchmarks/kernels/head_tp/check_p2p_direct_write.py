@@ -12,7 +12,6 @@ from statistics import median
 
 import torch
 import torch.distributed as dist
-import torch.distributed._symmetric_memory as symm_mem
 
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.head_tp_decode import DecodePolicy, HeadTPDecode
@@ -34,13 +33,14 @@ def _publish(
     QUERY: tl.constexpr,
     KV: tl.constexpr,
     TILE: tl.constexpr,
+    OWNER: tl.constexpr,
 ):
     head = tl.program_id(0)
     i = tl.arange(0, TILE)
     pos = tl.load(pos_ptr)
     q = tl.load(packet + head * (QUERY + KV) + i, i < QUERY, other=0)
     kv = tl.load(packet + head * (QUERY + KV) + QUERY + i, i < KV, other=0)
-    if head == 0:
+    if head == OWNER:
         page = tl.load(local_table + pos // BLOCK).to(tl.int64)
         token = (page * BLOCK + pos % BLOCK) * KV
         tl.store(local_q + i, q, i < QUERY)
@@ -57,18 +57,34 @@ def main():
     parser.add_argument("--block-size", type=int, default=256)
     parser.add_argument("--replays", type=int, default=100)
     parser.add_argument("--transport", choices=("nccl", "p2p", "both"), default="both")
+    parser.add_argument("--owner-rank", choices=(0, 1), type=int, default=0)
+    parser.add_argument("--first-transport", choices=("nccl", "p2p"), default="nccl")
     args = parser.parse_args()
-    block = args.block_size
-    if block < 16 or block % 16 or args.replays < 1:
+    if args.block_size < 16 or args.block_size % 16 or args.replays < 1:
         parser.error("block size must be a positive multiple of 16 and replays > 0")
-    if int(os.environ["WORLD_SIZE"]) != 2:
+    if os.environ.get("WORLD_SIZE") != "2" or os.environ.get("LOCAL_WORLD_SIZE") != "2":
         parser.error("run on two processes with two CUDA GPUs visible to both")
     rank = int(os.environ["LOCAL_RANK"])
+    if torch.cuda.device_count() < 2:
+        parser.error("Both ranks must see the two CUDA devices")
+    if args.transport != "nccl" and not (
+        torch.cuda.can_device_access_peer(0, 1)
+        and torch.cuda.can_device_access_peer(1, 0)
+    ):
+        parser.error("Direct writes require bidirectional CUDA P2P")
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
-    dtype = torch.bfloat16
     dist.init_process_group("nccl", device_id=device)
-    cpu = dist.new_group(backend="gloo")
+    try:
+        compare_transports(args, rank, device, dist.new_group(backend="gloo"))
+    finally:
+        dist.destroy_process_group()
+
+
+def compare_transports(args, rank, device, cpu):
+    block = args.block_size
+    owner = args.owner_rank
+    dtype = torch.bfloat16
     result = {}
     g, d = 8, 256
     kv_shape = (4, 2, block, 2 * d)
@@ -99,8 +115,8 @@ def main():
     use_p2p = args.transport != "nccl"
     handle = None
     if use_p2p:
-        if not torch.cuda.can_device_access_peer(rank, 1 - rank):
-            raise RuntimeError("direct-write prototype requires bidirectional CUDA P2P")
+        import torch.distributed._symmetric_memory as symm_mem
+
         if symm_mem.get_backend(device) != "CUDA":
             symm_mem.set_backend("CUDA")
         kv_n, q_n, out_n = map(math.prod, (kv_shape, q_shape, out_shape))
@@ -151,7 +167,7 @@ def main():
     def run(mode):
         if mode == "p2p":
             assert handle is not None
-            if rank == 0:
+            if rank == owner:
                 _publish[(2,)](
                     packet,
                     pos,
@@ -165,11 +181,13 @@ def main():
                     g * d,
                     2 * d,
                     triton.next_power_of_2(g * d),
+                    owner,
                 )
             handle.barrier(channel=0)
         else:
             dist.all_gather_into_tensor(gathered_packet, packet)
-            receive(gathered_packet[rank : rank + 1], query, cache, decode)
+            shard = 2 * owner + rank
+            receive(gathered_packet[shard : shard + 1], query, cache, decode)
         decode.paged_decode(
             query,
             cache.view(-1, block, 1, 2 * d)[..., :d],
@@ -178,21 +196,23 @@ def main():
             out=partial_o,
         )
         if mode == "p2p":
-            if rank == 0:
-                result_o[:1].copy_(partial_o)
+            if rank == owner:
+                result_o[rank : rank + 1].copy_(partial_o)
             else:
-                peer_o[1:].copy_(partial_o)
+                peer_o[rank : rank + 1].copy_(partial_o)
             handle.barrier(channel=1)
         else:
             dist.all_gather_into_tensor(result_o, partial_o)
 
-    modes = ("nccl", "p2p") if args.transport == "both" else (args.transport,)
+    modes = (args.transport,)
+    if args.transport == "both":
+        modes = ("nccl", "p2p") if args.first_transport == "nccl" else ("p2p", "nccl")
     for mode in modes:
         expected_cache.zero_()
         expected_flat[table[0], : positions[0]].copy_(history[:, rank])
         cache.copy_(expected_cache)
         stage(positions[0])
-        if rank == 0:
+        if rank == owner:
             packet.copy_(packets[0])
         run(mode)
         torch.cuda.synchronize()
@@ -208,7 +228,7 @@ def main():
         for step, p in enumerate(positions):
             stage(p)
             reference_packet = packets[step]
-            if rank == 0:
+            if rank == owner:
                 packet.copy_(reference_packet)
             expected_flat[table[p // block], p % block].copy_(
                 reference_packet[rank, g:].flatten()
@@ -216,7 +236,7 @@ def main():
             graph.replay()
             torch.cuda.synchronize()
             torch.testing.assert_close(cache, expected_cache, atol=0, rtol=0)
-            if rank == 0:
+            if rank == owner:
                 dense[p].copy_(reference_packet[:, g:].flatten(1))
                 k, v = dense[: p + 1].split(d, dim=-1)
                 logits = torch.einsum(
@@ -241,19 +261,18 @@ def main():
             )
             dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
             samples.append(elapsed.item())
-        if rank == 0:
+        if rank == owner:
             print(
                 f"{mode}: five validated replays, "
                 f"slower-rank whole-graph {median(samples):.2f} us"
             )
         torch.cuda.synchronize()
         graph.reset()
-    if rank == 0 and args.transport == "both":
+    if rank == owner and args.transport == "both":
         for actual, expected in zip(result["p2p"], result["nccl"], strict=True):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.cuda.synchronize()
     dist.barrier()
-    dist.destroy_process_group()
 
 
 if __name__ == "__main__":
