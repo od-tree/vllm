@@ -167,6 +167,14 @@ comparisons, give `analyze_request_replay.py` the authoritative `--plan` and
 the denominator. The occupancy plot accepts `--dp-size` for more than two
 workers.
 
+To benchmark the worker decode loop, set `HEADTP_ASYNC_SCHEDULING=1` and
+compare `head_tp.decode_quantum_steps=1,2,4` at a fixed plan-window setting.
+Start with a pair of real-prefill servers. Run the serving checker with
+`--output-tokens 64` on both, save the step-1 reference, then compare the
+quantum server using `--reference` and `--check-contention`. Verify that
+the engine's shutdown log contains quanta longer than one step before
+interpreting a performance comparison.
+
 ### Replaying on B300
 
 Use the SM103 research build from the

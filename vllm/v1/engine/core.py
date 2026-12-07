@@ -98,6 +98,11 @@ from vllm.v1.engine.utils import (
     get_physical_gpu_ids_for_local_dp_rank,
 )
 from vllm.v1.executor import Executor
+from vllm.v1.executor.decode_quantum import (
+    DecodeQuantum,
+    agree_decode_quantum,
+    continues_decode_quantum,
+)
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     FT_UTILITY_METHOD,
     EngineCoreSentinel,
@@ -369,12 +374,11 @@ class EngineCore:
         scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         from vllm.v1.head_tp import decode_options
 
-        if decode_options(vllm_config) is not None:
-            if (
-                not vllm_config.use_v2_model_runner
-                or vllm_config.kv_transfer_config is not None
-            ):
-                raise ValueError("packed head-TP requires V2 with worker-local KV")
+        if decode_options(vllm_config) is not None and (
+            not vllm_config.use_v2_model_runner
+            or vllm_config.kv_transfer_config is not None
+        ):
+            raise ValueError("packed head-TP requires V2 with worker-local KV")
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -2433,6 +2437,9 @@ class DPEngineCoreProc(EngineCoreProc):
     """ZMQ-wrapper for running EngineCore in background process
     in a data parallel context."""
 
+    decode_quantum_steps = 1
+    decode_quantum_armed = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -2450,6 +2457,34 @@ class DPEngineCoreProc(EngineCoreProc):
         scheduler_config = vllm_config.scheduler_config
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
+        from vllm.v1.head_tp import decode_options
+
+        opts = decode_options(vllm_config)
+        if opts is not None and opts.decode_quantum_steps > 1:
+            from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+            parallel = vllm_config.parallel_config
+            if (
+                not opts.allows_frontend(parallel)
+                or not scheduler_config.async_scheduling
+                or not vllm_config.use_v2_model_runner
+                or not issubclass(executor_class, MultiprocExecutor)
+                or parallel.world_size != 1
+                or parallel.enable_fault_tolerance
+                or vllm_config.speculative_config is not None
+                or self.dp_sync_interval < 2
+            ):
+                raise ValueError(
+                    "head_tp.decode_quantum_steps requires internal load admission, "
+                    "V2, async scheduling, the mp executor with one worker per DP "
+                    "rank, dp_sync_interval >= 2, and no speculation or fault tolerance"
+                )
+            import torch
+
+            self.decode_quantum_steps = opts.decode_quantum_steps
+            self.decode_quantum_seconds = opts.decode_quantum_ms / 1000
+            self.decode_quantum_vote = torch.zeros(2, dtype=torch.int32, device="cpu")
+            self.decode_quantum_counts: dict[int, int] = defaultdict(int)
 
         # Counts forward-passes of the model so that we can synchronize
         # finished with DP peers every N steps.
@@ -2480,11 +2515,13 @@ class DPEngineCoreProc(EngineCoreProc):
             engine_index=dp_rank,
             tensor_queue=tensor_queue,
         )
-        from vllm.v1.head_tp import decode_options
         from vllm.v1.core.head_tp_storage import PackedKVCoordinator
 
-        opts = decode_options(vllm_config)
         self.packed_kv = PackedKVCoordinator(self, opts) if opts is not None else None
+        if self.decode_quantum_steps > 1 and (
+            self.packed_kv is None or not self.packed_kv.frontend
+        ):
+            raise ValueError("Decode quanta require the internal DP coordinator")
         self.next_head_tp_report = 0.0
         self.last_head_tp_load = None
         self._attach_head_tp_wire()
@@ -2531,6 +2568,12 @@ class DPEngineCoreProc(EngineCoreProc):
         self.dp_group, self.dp_store = dp_group, dp_store
 
     def shutdown(self):
+        if (counts := getattr(self, "decode_quantum_counts", None)) is not None:
+            logger.info(
+                "Request-level TP decode quantum lengths (DP rank %d): %s",
+                self.dp_rank,
+                dict(counts),
+            )
         super().shutdown()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
@@ -2643,7 +2686,8 @@ class DPEngineCoreProc(EngineCoreProc):
             load = (
                 sum(lengths),
                 max(lengths, default=0),
-                sum(self.dp_rank in lease.members for lease in self.packed_kv.leases) >= self.packed_kv.slot_limit,
+                sum(self.dp_rank in lease.members for lease in self.packed_kv.leases)
+                >= self.packed_kv.slot_limit,
             )
             self.next_head_tp_report = now + self.packed_kv.load_report_interval_s
             if (
@@ -2679,6 +2723,105 @@ class DPEngineCoreProc(EngineCoreProc):
             self.prefill_schedule_interval > 1
             and self.step_counter % self.prefill_schedule_interval != 0
         )
+
+    def _agree_decode_quantum(self, local_ready: bool) -> bool:
+        """All DP engines must grant the next step or stop at the same boundary."""
+        return agree_decode_quantum(
+            self.decode_quantum_vote,
+            self.dp_group,
+            self.dp_size,
+            local_ready=local_ready,
+            has_work=bool(self.scheduler.running),
+        )
+
+    def _decode_quantum_ready(self) -> bool:
+        scheduler = self.scheduler
+        if (
+            not self.is_running()
+            or self.pending_pause
+            or self.model_executor.is_sleeping
+            or scheduler.pause_state != PauseState.UNPAUSED
+            or not self.input_queue.empty()
+            or not self.aborts_queue.empty()
+            or scheduler.has_finished_requests()
+        ):
+            return False
+        running, waiting = scheduler.get_request_counts()
+        if waiting and (not running or not self._should_throttle_prefills()):
+            return False
+        return all(
+            request.num_output_tokens > 0
+            and not request.is_prefill_chunk
+            and not request.use_structured_output
+            and not request.resumable
+            for request in scheduler.running
+        )
+
+    def _process_decode_quantum(self) -> int:
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+        self.decode_quantum_armed = False
+        # Every DP rank has already submitted the same number of real or dummy
+        # steps. Finish consuming them before using the RPC queues directly.
+        while self.batch_queue:
+            outputs, _ = self.step_with_batch_queue(drain_only=True)
+            for output in outputs.items() if outputs else ():
+                self.output_queue.put_nowait(output)
+        if not self._agree_decode_quantum(self._decode_quantum_ready()):
+            return 0
+
+        executor = self.model_executor
+        assert isinstance(executor, MultiprocExecutor)
+        until_wave_sync = self.dp_sync_interval - (
+            self.step_counter % self.dp_sync_interval
+        )
+        steps = min(self.decode_quantum_steps, until_wave_sync)
+        deadline = time.monotonic() + self.decode_quantum_seconds
+
+        with executor.decode_quantum(steps) as quantum:
+            def execute(stream: DecodeQuantum) -> bool:
+                return (
+                    self._execute_decode_quantum_step(stream)
+                    and time.monotonic() < deadline
+                )
+
+            self.decode_quantum_armed = quantum.run(execute, self._agree_decode_quantum)
+        # The outer loop accounts for the last step and performs any due
+        # wave/lease synchronization after the worker acknowledged closure.
+        self.step_counter -= 1
+        self.decode_quantum_counts[quantum.executed] += 1
+        return quantum.executed
+
+    def _execute_decode_quantum_step(self, quantum: DecodeQuantum) -> bool:
+        get_watch_dog().feed()
+        outputs = None
+        schedule = None
+        if self.scheduler.has_requests():
+            schedule = self.scheduler.schedule(self._should_throttle_prefills())
+            grammar = self.scheduler.get_grammar_bitmask(schedule)
+            with (
+                self.capture_iteration_details(schedule) as details,
+                self.log_error_detail(schedule),
+            ):
+                result = quantum.step(schedule, grammar)
+                if result is None:
+                    raise RuntimeError("Decode quantum lost the scheduled output")
+                self._process_aborts_queue()
+                outputs = self.scheduler.update_from_output(schedule, result)
+            self._attach_iteration_details(outputs, details)
+            self._attach_weight_version(outputs)
+        else:
+            quantum.step(None, None)
+            self._process_aborts_queue()
+
+        for output in outputs.items() if outputs else ():
+            self.output_queue.put_nowait(output)
+        self.step_counter += 1
+        self._maybe_publish_request_counts()
+
+        # The scheduler has consumed this result before the next vote,
+        # including an EOS or an abort that arrived during worker execution.
+        return continues_decode_quantum(schedule) and self._decode_quantum_ready()
 
     @fault_tolerant_wrapper
     def run_busy_loop(self):
@@ -2716,7 +2859,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 advance_start = profile.start()
                 self.packed_kv.advance()
                 profile.finish("advance", self.dp_rank, advance_start)
-            executed = self._process_engine_step()
+            quantum_steps = (
+                self._process_decode_quantum() if self.decode_quantum_armed else 0
+            )
+            executed = quantum_steps > 0 or self._process_engine_step()
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
@@ -2816,6 +2962,14 @@ class DPEngineCoreProc(EngineCoreProc):
             # Publish committed lease changes before an idle engine goes to sleep.
             self.next_head_tp_report = 0.0
             self._maybe_publish_request_counts()
+
+        if self.decode_quantum_steps > 1:
+            self.decode_quantum_armed = (
+                has_unfinished
+                and not pause_consensus
+                and not (event is not None and event.item())
+                and self._agree_decode_quantum(self._decode_quantum_ready())
+            )
 
         if pause_consensus:
             self.ignore_start_dp_wave = True

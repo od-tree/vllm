@@ -10,9 +10,9 @@ import time
 import traceback
 import weakref
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -69,6 +69,12 @@ from vllm.utils.torch_utils import (
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
+from vllm.v1.executor.decode_quantum import (
+    DecodeQuantum,
+    DecodeQuantumStep,
+    StartDecodeQuantum,
+    serve_decode_quantum,
+)
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -435,6 +441,32 @@ class MultiprocExecutor(Executor):
             unique_reply_rank=self.output_rank,
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
         )
+
+    @contextmanager
+    def decode_quantum(self, steps: int) -> Iterator[DecodeQuantum]:
+        """Give one worker exclusive use of the existing RPC and result queues."""
+        if self.futures_queue or self.local_world_size != 1 or self.world_size != 1:
+            raise RuntimeError("Decode quantum requires one idle worker per engine")
+        if self.is_failed:
+            raise RuntimeError("Executor failed.")
+        assert self.rpc_broadcast_mq is not None
+        response = self.response_mqs[self.output_rank]
+        timeout = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+
+        def receive():
+            status, value = response.dequeue(timeout=timeout)
+            if status != WorkerProc.ResponseStatus.SUCCESS:
+                raise RuntimeError(f"Worker decode quantum failed: {value}")
+            for aggregator in (self.kv_output_aggregator, self.ec_output_aggregator):
+                if value is not None and aggregator is not None:
+                    value = aggregator.aggregate([value])
+            return value
+
+        quantum = DecodeQuantum(steps, self.rpc_broadcast_mq.enqueue, receive)
+        try:
+            yield quantum
+        finally:
+            quantum.close()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         # OPTIMIZATION: Get output only from a single worker (output_rank)
@@ -1157,8 +1189,46 @@ class WorkerProc:
         while True:
             with get_watch_dog().disable():
                 rpc_request = self.rpc_broadcast_mq.dequeue(indefinite=True)
-            self._execute_worker_rpc(rpc_request)
+            if isinstance(rpc_request, StartDecodeQuantum):
+                self._execute_decode_quantum(rpc_request)
+            else:
+                self._execute_worker_rpc(rpc_request)
             del rpc_request
+
+    def _execute_decode_quantum(self, start: StartDecodeQuantum) -> None:
+        assert self.rpc_broadcast_mq is not None
+        watchdog = get_watch_dog()
+        timeout = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+
+        def receive():
+            with watchdog.disable():
+                return self.rpc_broadcast_mq.dequeue(timeout=timeout)
+
+        def execute(step: DecodeQuantumStep):
+            watchdog.feed()
+            schedule = step.schedule
+            if schedule is None:
+                self.worker.execute_dummy_batch()
+                return None
+            output = self.worker.execute_model(schedule)
+            if schedule.total_num_scheduled_tokens == 0:
+                self.worker.execute_dummy_batch()
+            elif output is None:
+                output = self.worker.sample_tokens(step.grammar)
+            watchdog.feed()
+            return output
+
+        try:
+            serve_decode_quantum(
+                start,
+                receive,
+                execute,
+                self.handle_output,
+                self.worker.synchronize_device,
+            )
+        except Exception as exc:
+            self.enqueue_output(exc)
+            raise
 
     def _execute_worker_rpc(
         self,

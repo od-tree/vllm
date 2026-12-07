@@ -17,6 +17,8 @@ def test_decode_configuration_keeps_topology_defaults():
     assert (pair.admission, pair.tile, pair.max_splits) == ("longest", "minimax", 8)
     assert (group.admission, group.tile, group.max_splits) == ("load", "work", 64)
     assert pair.load_report_interval_s == 0.1
+    assert pair.decode_quantum_steps == 1
+    assert pair.decode_quantum_ms == 50
     explicit = HeadTPConfig.from_options(
         {"admission": "local", "max_context": 1024, "load_report_interval_ms": 25}, 4
     )
@@ -29,6 +31,8 @@ def test_decode_configuration_keeps_topology_defaults():
     ("name", "value"),
     [
         ("decode_plan_window", True),
+        ("decode_quantum_steps", 17),
+        ("decode_quantum_ms", float("nan")),
         ("max_packed_requests", 0),
         ("head_splits", [[1, 0]]),
         ("tp_sizes", [1]),

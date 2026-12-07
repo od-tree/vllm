@@ -328,6 +328,25 @@ individual tokens. Each worker logs native and packed reuse counts and
 rejection reasons at shutdown. Use the same workload with window 1 to measure
 the savings and the cost of unsuccessful votes.
 
+### Run a bounded worker decode quantum
+
+Enable `head_tp.decode_quantum_steps` with internal `admission="load"`,
+the V2 runner, `--async-scheduling`, and one multiprocessing worker per
+DP rank. This path requires `dp_sync_interval >= 2` and runs without
+speculative decoding or fault tolerance. The default step budget is 1.
+Try 2 or 4 first. `decode_quantum_ms` defaults to 50 and is checked after
+each completed step. A single step may exceed that time.
+
+Each worker stays in one execution loop for the quantum and returns one
+result at a time. The engine consumes the result and publishes tokens
+before granting another step. Idle helper ranks issue dummy forwards when
+their peers execute real work. Engines vote at every step boundary.
+EOS, observed aborts, preemption, batch transitions and pending client work
+can stop the quantum early. The worker fences its device and acknowledges
+closure before the engine can run the usual DP wave and lease updates.
+Prefill and requests with a structured or resumable stream enter the
+ordinary scheduler. The engine logs the observed quantum lengths at shutdown.
+
 The native scheduler passes local prefills through and holds proposed or
 capacity-mandated requests before allocating their first KV slots. The engine
 piggybacks an admission/release flag on its existing global DP wave sync

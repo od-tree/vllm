@@ -504,6 +504,8 @@ def main():
                 packed_slots=head_tp.get("max_packed_requests", 1),
                 routing=head_tp.get("routing", "joint"),
                 decode_plan_window=head_tp.get("decode_plan_window", 1),
+                decode_quantum_steps=head_tp.get("decode_quantum_steps", 1),
+                decode_quantum_ms=head_tp.get("decode_quantum_ms", 50),
             )
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "run-manifest.json").write_text(

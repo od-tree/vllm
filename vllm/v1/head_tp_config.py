@@ -100,6 +100,8 @@ class HeadTPConfig:
     max_splits: int
     max_packed_requests: int
     decode_plan_window: int
+    decode_quantum_steps: int
+    decode_quantum_ms: float
     tp_sizes: tuple[int, ...] | None
     head_splits: tuple[tuple[int, ...], ...]
     auto_head_split: bool
@@ -147,6 +149,12 @@ class HeadTPConfig:
             raise ValueError(
                 "head_tp.load_report_interval_ms must be finite and positive"
             )
+        quantum_steps = _positive_int(options, "decode_quantum_steps", 1)
+        if quantum_steps > 16:
+            raise ValueError("head_tp.decode_quantum_steps must be in [1,16]")
+        quantum_ms = float(options.get("decode_quantum_ms", 50))
+        if not isfinite(quantum_ms) or quantum_ms <= 0:
+            raise ValueError("head_tp.decode_quantum_ms must be finite and positive")
         return cls(
             admission=admission,
             costs=AdmissionCosts.from_options(options),
@@ -155,6 +163,8 @@ class HeadTPConfig:
             max_splits=splits,
             max_packed_requests=_positive_int(options, "max_packed_requests", 1),
             decode_plan_window=_positive_int(options, "decode_plan_window", 1),
+            decode_quantum_steps=quantum_steps,
+            decode_quantum_ms=quantum_ms,
             tp_sizes=tuple(widths) if widths is not None else None,
             head_splits=tuple(tuple(counts) for counts in layouts),
             auto_head_split=auto,
