@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Join two workers' uniform-decode KV-work records by DP dispatch ID."""
+"""Join workers' uniform-decode KV-work records by DP dispatch ID."""
 
 import argparse
 import csv
@@ -9,15 +9,39 @@ from pathlib import Path
 from statistics import mean
 
 
-def load_rank(directory, rank):
-    if not (directory / f"kv-work-rank-{rank}.done").is_file():
+def world_size(directory):
+    sizes = set()
+    for path in directory.glob("kv-work-rank-*.done"):
+        if contents := path.read_text().strip():
+            sizes.add(json.loads(contents)["world_size"])
+    if len(sizes) > 1:
+        raise ValueError("ranks recorded different DP world sizes")
+    size = sizes.pop() if sizes else 2
+    if size < 2:
+        raise ValueError("KV work profiling requires at least two ranks")
+    return size
+
+
+def load_rank(directory, rank, size):
+    marker = directory / f"kv-work-rank-{rank}.done"
+    if not marker.is_file():
         raise ValueError(f"rank {rank} has no clean-close marker")
+    contents = marker.read_text().strip()
+    metadata = json.loads(contents) if contents else None
     rows = {}
-    for line in (directory / f"kv-work-rank-{rank}.jsonl").read_text().splitlines():
-        row = json.loads(line)
-        if row["rank"] != rank or row["step"] in rows:
-            raise ValueError(f"wrong rank or duplicate dispatch: {row}")
-        rows[row["step"]] = row
+    with (directory / f"kv-work-rank-{rank}.jsonl").open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row["rank"] != rank or row["step"] in rows:
+                raise ValueError(f"wrong rank or duplicate dispatch: {row}")
+            rows[row["step"]] = row
+    if metadata is not None and (
+        metadata.get("version") != 1
+        or metadata.get("rank") != rank
+        or metadata.get("world_size") != size
+        or metadata.get("records") != len(rows)
+    ):
+        raise ValueError(f"rank {rank} does not match its clean-close marker")
     return rows
 
 
@@ -48,16 +72,17 @@ def main():
     requests = [json.loads(s) for s in args.requests.read_text().splitlines()]
     start = min(r["scheduled"] for r in requests)
     end = max(r["end"] for r in requests)
-    rank0, rank1 = (load_rank(args.profile, rank) for rank in range(2))
+    size = world_size(args.profile)
+    workers = [load_rank(args.profile, rank, size) for rank in range(size)]
     graphs = load_graphs(args.graph_profile)
     rows = []
-    for step in sorted(rank0.keys() | rank1.keys()):
-        a, b = rank0.get(step), rank1.get(step)
-        present = [r for r in (a, b) if r is not None]
+    for step in sorted({step for worker in workers for step in worker}):
+        present = [worker[step] for worker in workers if step in worker]
         if not any(start <= r["stamp"] <= end for r in present):
             continue
-        if a is None or b is None:
+        if len(present) != size:
             raise ValueError(f"missing rank at formal dispatch {step}")
+        first = present[0]
         for name in (
             "bucket",
             "packed",
@@ -65,32 +90,31 @@ def main():
             "dp_num_reqs",
             "packed_routes",
         ):
-            if a[name] != b[name]:
+            if any(first[name] != r[name] for r in present[1:]):
                 raise ValueError(f"rank disagreement on {name} at dispatch {step}")
-        if a["dummy"] and b["dummy"]:
+        if all(r["dummy"] for r in present):
             continue
-        l0, l1 = (
-            r["dense_kv_head_tokens"] + r["sharded_kv_head_tokens"] for r in (a, b)
-        )
+        loads = [
+            r["dense_kv_head_tokens"] + r["sharded_kv_head_tokens"] for r in present
+        ]
         row = dict(
             dp_call=step,
-            since_start_s=min(a["stamp"], b["stamp"]) - start,
-            bucket=a["bucket"],
-            packed=a["packed"],
-            active_packed_requests=a["active_packed_requests"],
-            rank0_rows=a["rows"],
-            rank1_rows=b["rows"],
-            scheduled_decode_tokens=a["scheduled_tokens"] + b["scheduled_tokens"],
-            rank0_dense=a["dense_kv_head_tokens"],
-            rank0_sharded=a["sharded_kv_head_tokens"],
-            rank1_dense=b["dense_kv_head_tokens"],
-            rank1_sharded=b["sharded_kv_head_tokens"],
-            rank0_kv_head_tokens=l0,
-            rank1_kv_head_tokens=l1,
-            abs_delta=abs(l0 - l1),
-            heavier_rank_kv_head_tokens=max(l0, l1),
+            since_start_s=min(r["stamp"] for r in present) - start,
+            bucket=first["bucket"],
+            packed=first["packed"],
+            active_packed_requests=first["active_packed_requests"],
         )
-        for rank in range(2):
+        row.update({f"rank{rank}_rows": r["rows"] for rank, r in enumerate(present)})
+        row["scheduled_decode_tokens"] = sum(r["scheduled_tokens"] for r in present)
+        for rank, r in enumerate(present):
+            row[f"rank{rank}_dense"] = r["dense_kv_head_tokens"]
+            row[f"rank{rank}_sharded"] = r["sharded_kv_head_tokens"]
+        row.update(
+            {f"rank{rank}_kv_head_tokens": load for rank, load in enumerate(loads)}
+        )
+        row["abs_delta"] = max(loads) - min(loads)
+        row["heavier_rank_kv_head_tokens"] = max(loads)
+        for rank in range(size):
             for stage in ("replay", "replay_gap"):
                 row[f"rank{rank}_{stage}_ms"] = graphs.get((rank, step, stage))
         rows.append(row)
@@ -122,8 +146,9 @@ def main():
                     row["scheduled_decode_tokens"] for row in group
                 ),
                 paired_graph_timing_steps=sum(
-                    row["rank0_replay_ms"] is not None
-                    and row["rank1_replay_ms"] is not None
+                    all(
+                        row[f"rank{rank}_replay_ms"] is not None for rank in range(size)
+                    )
                     for row in group
                 ),
             )

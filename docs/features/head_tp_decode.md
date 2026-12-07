@@ -774,12 +774,14 @@ Parent stages include their children, and both ranks may wait in the same
 collective. Compare per-rank durations and retain unprofiled runs for absolute
 performance claims.
 
-For the two-GPU `owner_first` 2/4-slot comparison, set
+For a request-level TP run, set
 `VLLM_HEAD_TP_KV_PROFILE_DIR` to a fresh local directory for each arm. Uniform
 single-token FULL decode records local and sharded KV head-token counts from
 CPU batch metadata and existing packed spans. Dummy helpers contribute their
 actual shard work. The worker buffers its records and flushes them on a clean
-server shutdown. The diagnostic adds no new collective or GPU readback.
+server shutdown. Completion markers include the DP world size and number of
+records, including zero-sample workers. The diagnostic adds no new collective
+or GPU readback.
 The count excludes padded rows and the masked dense copies of packed requests.
 It measures logical KV demand before tiling, rather than measured HBM traffic.
 

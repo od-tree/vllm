@@ -7,6 +7,7 @@ from collections import deque
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
+from typing import NamedTuple
 
 import torch
 
@@ -16,12 +17,30 @@ DIRECTORY = envs.VLLM_HEAD_TP_PROFILE_DIR
 KV_DIRECTORY = envs.VLLM_HEAD_TP_KV_PROFILE_DIR
 
 
+class KVWork(NamedTuple):
+    dense: int
+    sharded: int
+    active_packed: int
+
+
 class KVWorkProfile:
     """Buffer host-side KV demand records keyed by synchronized dispatch."""
 
-    def __init__(self, rank: int):
+    def __init__(self, rank: int, world_size: int, directory: str):
         self.rank = rank
+        self.world_size = world_size
+        self.path = Path(directory)
         self.log = None
+        self.records = 0
+        self.closed = False
+
+    def _open_log(self):
+        if self.log is None:
+            self.path.mkdir(parents=True, exist_ok=True)
+            self.log = (self.path / f"kv-work-rank-{self.rank}.jsonl").open(
+                "x", buffering=256 * 1024
+            )
+        return self.log
 
     def record(
         self,
@@ -32,19 +51,11 @@ class KVWorkProfile:
         dummy,
         rows,
         tokens,
-        dense,
-        sharded,
-        active_packed,
+        work: KVWork,
         dp_num_reqs,
         packed_routes,
     ):
-        if self.log is None:
-            assert KV_DIRECTORY is not None
-            path = Path(KV_DIRECTORY)
-            path.mkdir(parents=True, exist_ok=True)
-            self.log = (path / f"kv-work-rank-{self.rank}.jsonl").open(
-                "x", buffering=256 * 1024
-            )
+        log = self._open_log()
         record = dict(
             rank=self.rank,
             step=dp_call,
@@ -54,19 +65,30 @@ class KVWorkProfile:
             dummy=dummy,
             rows=rows,
             scheduled_tokens=tokens,
-            dense_kv_head_tokens=dense,
-            sharded_kv_head_tokens=sharded,
-            active_packed_requests=active_packed,
+            dense_kv_head_tokens=work.dense,
+            sharded_kv_head_tokens=work.sharded,
+            active_packed_requests=work.active_packed,
             dp_num_reqs=dp_num_reqs,
             packed_routes=packed_routes if packed else (),
         )
-        self.log.write(json.dumps(record, separators=(",", ":")) + "\n")
+        log.write(json.dumps(record, separators=(",", ":")) + "\n")
+        self.records += 1
 
     def close(self):
-        if self.log is not None:
-            self.log.close()
-            assert KV_DIRECTORY is not None
-            (Path(KV_DIRECTORY) / f"kv-work-rank-{self.rank}.done").touch()
+        if self.closed:
+            return
+        self._open_log().close()
+        (self.path / f"kv-work-rank-{self.rank}.done").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "rank": self.rank,
+                    "world_size": self.world_size,
+                    "records": self.records,
+                }
+            )
+        )
+        self.closed = True
 
 
 @lru_cache

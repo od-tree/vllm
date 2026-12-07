@@ -341,9 +341,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.decode_plan_window: DecodePlanWindow | None = None
         self.head_tp_layout_versions = LayoutVersions()
         self.kv_work_profile = (
-            profile.KVWorkProfile(self.dp_rank)
+            profile.KVWorkProfile(self.dp_rank, self.dp_size, profile.KV_DIRECTORY)
             if profile.KV_DIRECTORY
-            and self.dp_size == 2
+            and self.dp_size >= 2
             and self.vllm_config.speculative_config is None
             else None
         )
@@ -2263,17 +2263,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (
                 kv_profile is not None
                 and decode is not None
-                and decode.slot_limit in (2, 4)
                 and batch_desc.uniform_token_count == 1
                 and not is_profile
             ):
                 rows = 0 if dummy_run else input_batch.num_reqs
                 if decode.enabled:
-                    dense, sharded, active = decode.kv_work
+                    work = decode.kv_work
                 else:
                     lengths = input_batch.num_computed_tokens_np[:rows]
-                    dense = (int(lengths.sum(dtype=np.int64)) + rows) * decode.h
-                    sharded = active = 0
+                    work = profile.KVWork(
+                        (int(lengths.sum(dtype=np.int64)) + rows) * decode.h, 0, 0
+                    )
                 kv_profile.record(
                     dp_call=dp_call,
                     bucket=batch_desc.num_tokens,
@@ -2281,9 +2281,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy=dummy_run,
                     rows=rows,
                     tokens=0 if dummy_run else input_batch.num_tokens,
-                    dense=dense,
-                    sharded=sharded,
-                    active_packed=active,
+                    work=work,
                     dp_num_reqs=dp_sync_state.num_reqs,
                     packed_routes=dp_sync_state.packed_routes,
                 )

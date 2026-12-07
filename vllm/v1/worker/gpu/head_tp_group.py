@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1 import head_tp_profile as profile
 from vllm.v1.worker.gpu.head_tp_decode import HeadTPDecode
 
 
@@ -183,6 +184,12 @@ class GroupHeadTPDecode(HeadTPDecode):
             self.offset.fill_(pos % self.block)
             self.used[dense_rows : dense_rows + heads].fill_(pos + 1)
 
+        if profile.KV_DIRECTORY:
+            self.kv_work = profile.KVWork(
+                self.h * sum(r.position + 1 for i, r in enumerate(rows) if i != idx),
+                heads * (pos + 1) if n else 0,
+                sum(bool(count) for _, count in routes),
+            )
         if self.plan_splits:
             spans = [
                 (i * self.h, self.h, row.position + 1)

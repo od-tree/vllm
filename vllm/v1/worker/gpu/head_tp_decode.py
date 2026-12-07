@@ -238,6 +238,7 @@ class HeadTPDecode:
         self.physical = [[], []]
         self.address = [None, None]
         self.mixed = False
+        self.kv_work = profile.KVWork(0, 0, 0)
         self.group = device_group
         self.cpu_group = cpu_group
         self._mapping_key = None
@@ -471,6 +472,12 @@ class HeadTPDecode:
         if peer_q:
             self.offset.fill_(peer_pos % self.block)
         stamp = profile.finish("mapping", self.rank, stamp)
+        if profile.KV_DIRECTORY:
+            self.kv_work = profile.KVWork(
+                self.h * sum(r.position + 1 for i, r in enumerate(rows) if i != idx),
+                self.half * ((pos + 1 if nq else 0) + (peer_pos + 1 if peer_q else 0)),
+                int(bool(nq)) + int(bool(peer_q)),
+            )
         if not self.plan_splits:
             self.prepare_decode_metadata(b, return_row=idx)
             profile.finish("decode_metadata", self.rank, stamp)

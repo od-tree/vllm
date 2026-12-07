@@ -184,7 +184,7 @@ class BatchedHeadTPDecode(HeadTPDecode):
             self.used[dense + start : dense + start + n].fill_(pos + 1)
             spans.append((dense + start, n, pos + 1))
         if profile.KV_DIRECTORY:
-            self.kv_work = (
+            self.kv_work = profile.KVWork(
                 sum(heads * length for _, heads, length in spans[:dense_spans]),
                 sum(heads * length for _, heads, length in spans[dense_spans:]),
                 len(active),

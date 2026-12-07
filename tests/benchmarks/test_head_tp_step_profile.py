@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
+
+from benchmarks.kernels.head_tp.h100.summarize_kv_work import load_rank, world_size
 from benchmarks.kernels.head_tp.summarize_step_profile import summarize
+from vllm.v1.head_tp_profile import KVWork, KVWorkProfile
 
 
 def test_profile_excludes_a_discontinuous_decode_and_keeps_idle_peer():
@@ -62,3 +66,31 @@ def test_profile_splits_an_idle_peers_run_at_a_missing_dispatch():
     for rank in summary["ranks"].values():
         assert rank["intervals"] == 3
         assert rank["stages"]["replay_gap"]["mean_ms"] == 3.0
+
+
+def test_kv_profile_distinguishes_empty_and_unclosed_rank(tmp_path):
+    empty = KVWorkProfile(0, 4, str(tmp_path))
+    empty.close()
+    empty.close()
+    assert world_size(tmp_path) == 4
+    assert load_rank(tmp_path, 0, 4) == {}
+
+    active = KVWorkProfile(1, 4, str(tmp_path))
+    active.record(
+        dp_call=7,
+        bucket=4,
+        packed=True,
+        dummy=True,
+        rows=0,
+        tokens=0,
+        work=KVWork(0, 2048, 1),
+        dp_num_reqs=4,
+        packed_routes=((2047, 1),),
+    )
+    try:
+        with pytest.raises(ValueError, match="clean-close marker"):
+            load_rank(tmp_path, 1, 4)
+    finally:
+        active.close()
+    rows = load_rank(tmp_path, 1, 4)
+    assert list(rows) == [7] and rows[7]["sharded_kv_head_tokens"] == 2048
