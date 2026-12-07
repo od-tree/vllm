@@ -296,6 +296,12 @@ available. If concurrent arrivals changed feasibility, the engines can choose
 different helpers while retaining the owner and respecting required widths.
 The layout handshake runs at a DP wave boundary.
 
+`head_tp.load_report_interval_ms` controls periodic load reports with unchanged
+queue counts and defaults to 100 ms. Queue changes and committed layout
+updates still report promptly. The admission cost defaults were calibrated for
+the initial H100 BF16 setup. Keep the same values for matched comparisons and
+record explicit overrides when calibrating a different model or topology.
+
 `routing="owner_first"` keeps the native owner policy and scores local
 execution, the enabled widths, and any enabled unequal layouts for each new
 request using actual shard demand. `"weighted_owner_first"` is an alias.

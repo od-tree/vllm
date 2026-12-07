@@ -17,13 +17,18 @@ import torch
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.decode_tiles import (
-    minimax_split_counts,
-    work_split_counts,
     HEAD_TP_SPLIT_CAP,
-    flash_attn_split_kv_block_tokens as flash_attn_split_kv_block_tokens,
-    pack_head_tp_tile as pack_head_tp_tile,
+    minimax_split_counts,
     plan_decode_tiles,
+    work_split_counts,
 )
+from vllm.v1.decode_tiles import (
+    flash_attn_split_kv_block_tokens as flash_attn_split_kv_block_tokens,
+)
+from vllm.v1.decode_tiles import (
+    pack_head_tp_tile as pack_head_tp_tile,
+)
+from vllm.v1.head_tp_config import HeadTPConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -49,31 +54,32 @@ def packed_attention_group(kv_cache_config) -> int:
     return full[0]
 
 
-def decode_options(config: VllmConfig) -> dict[str, Any] | None:
+def decode_options(config: VllmConfig) -> HeadTPConfig | None:
     """Options for request-level GQA head sharding across DP workers."""
-    extra = config.additional_config
+    extra = getattr(config, "additional_config", None)
     opts = extra.get("head_tp", {}) if isinstance(extra, dict) else {}
     if not isinstance(opts, dict) or not isinstance(opts.get("enabled", False), bool):
         raise ValueError("head_tp must be an object with a boolean enabled field")
-    if opts.get("enabled") and config.parallel_config.data_parallel_size > 2:
-        return {"admission": "load", **opts}
-    return opts if opts.get("enabled", False) else None
+    if not opts.get("enabled", False):
+        return None
+    return HeadTPConfig.from_options(opts, config.parallel_config.data_parallel_size)
 
 
-def frontend_load_options(config: VllmConfig) -> dict[str, Any] | None:
+def frontend_load_options(config: VllmConfig) -> HeadTPConfig | None:
     """Group admission with internal routing and a fixed DP world."""
     options = decode_options(config)
     parallel = config.parallel_config
-    if (
-        options
-        and options.get("admission") == "load"
-        and parallel.data_parallel_size >= 2
-        and not parallel.data_parallel_external_lb
-        and not parallel.data_parallel_hybrid_lb
-        and not parallel.enable_elastic_ep
-    ):
+    if options and options.allows_frontend(parallel):
         return options
     return None
+
+
+def make_decode_policy(options: HeadTPConfig) -> DecodePolicy:
+    if options.policy_class:
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+
+        return resolve_obj_by_qualname(options.policy_class)(options.custom_policy_options)
+    return DecodePolicy(options)
 
 
 @dataclass(frozen=True)
@@ -86,10 +92,14 @@ class DecodePolicy:
     """Called outside capture on every decode step. None keeps all rows local."""
 
     def __init__(self, options):
-        self.threshold = int(options.get("min_context", 0))
-        self.tile = options.get(
-            "tile", "work" if options.get("admission") == "load" else "minimax"
-        )
+        if isinstance(options, HeadTPConfig):
+            self.threshold = options.costs.min_context
+            self.tile = options.tile
+        else:
+            self.threshold = int(options.get("min_context", 0))
+            self.tile = options.get(
+                "tile", "work" if options.get("admission") == "load" else "minimax"
+            )
         if self.tile not in ("minimax", "one", "work"):
             raise ValueError("head_tp.tile must be minimax, one or work")
 

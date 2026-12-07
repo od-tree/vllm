@@ -648,13 +648,14 @@ class FullAttentionSpec(AttentionSpec):
         # The admission check asks whether one sequence can fit. For a
         # head-sharded request size for the narrowest permitted group so every
         # advertised width can serve the configured maximum.
-        extra = getattr(vllm_config, "additional_config", None)
-        opts = extra.get("head_tp", {}) if isinstance(extra, dict) else {}
+        from vllm.v1.head_tp import decode_options
+
+        opts = decode_options(vllm_config)
         if (
-            opts.get("enabled")
+            opts is not None
             and vllm_config.parallel_config.data_parallel_size >= 2
-            and int(opts.get("max_context", max_model_len)) >= max_model_len
-            and int(opts.get("min_context", 0)) <= max_model_len
+            and opts.context_limit(max_model_len) >= max_model_len
+            and opts.costs.min_context <= max_model_len
         ):
             from vllm.v1.head_tp_admission import (
                 configured_head_splits,
@@ -665,9 +666,9 @@ class FullAttentionSpec(AttentionSpec):
             widths = supported_tp_sizes(
                 vllm_config.parallel_config.data_parallel_size,
                 self.num_kv_heads,
-                opts.get("tp_sizes"),
+                opts.tp_sizes,
             )
-            dense_threshold = max(0, int(opts.get("min_context", 0)) - 1)
+            dense_threshold = max(0, opts.costs.min_context - 1)
             pages = max(
                 cdiv(dense_threshold, self.block_size),
                 cdiv(max_model_len, min(widths) * self.block_size),

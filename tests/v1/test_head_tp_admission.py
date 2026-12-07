@@ -4,10 +4,40 @@ from dataclasses import replace
 import pytest
 
 from vllm.v1.head_tp_admission import AdmissionRow, LoadAdmission
+from vllm.v1.head_tp_config import HeadTPConfig
 
 
 def row(name, length, **kwargs):
     return replace(AdmissionRow(name, length, 0, 142, True), **kwargs)
+
+
+def test_decode_configuration_keeps_topology_defaults():
+    pair = HeadTPConfig.from_options({}, 2)
+    group = HeadTPConfig.from_options({}, 4)
+    assert (pair.admission, pair.tile, pair.max_splits) == ("longest", "minimax", 8)
+    assert (group.admission, group.tile, group.max_splits) == ("load", "work", 64)
+    assert pair.load_report_interval_s == 0.1
+    explicit = HeadTPConfig.from_options(
+        {"admission": "local", "max_context": 1024, "load_report_interval_ms": 25}, 4
+    )
+    assert (explicit.admission, explicit.tile) == ("local", "minimax")
+    assert explicit.context_limit(4096) == 1024
+    assert explicit.load_report_interval_s == 0.025
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("decode_plan_window", True),
+        ("max_packed_requests", 0),
+        ("head_splits", [[1, 0]]),
+        ("tp_sizes", [1]),
+        ("load_report_interval_ms", float("inf")),
+    ],
+)
+def test_decode_configuration_rejects_invalid_options(name, value):
+    with pytest.raises(ValueError, match=name):
+        HeadTPConfig.from_options({name: value}, 2)
 
 
 @pytest.mark.parametrize("owner", [0, 1])

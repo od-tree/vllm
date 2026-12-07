@@ -2645,7 +2645,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 max(lengths, default=0),
                 sum(self.dp_rank in lease.members for lease in self.packed_kv.leases) >= self.packed_kv.slot_limit,
             )
-            self.next_head_tp_report = now + 0.1
+            self.next_head_tp_report = now + self.packed_kv.load_report_interval_s
             if (
                 self.packed_kv.cost_model.routing != "legacy_owner_first"
                 or self.packed_kv.head_splits

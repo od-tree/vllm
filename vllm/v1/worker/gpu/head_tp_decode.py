@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.fa_utils import FA4_HD256_PAGE_SIZE
 from vllm.v1.attention.backends.fa4_paged_kv import expand_head_pages
 from vllm.v1.head_tp import DecodePolicy as DecodePolicy
 from vllm.v1.head_tp import DecodeRow as DecodeRow
+from vllm.v1.head_tp_config import HeadTPConfig
 
 logger = init_logger(__name__)
 
@@ -44,11 +45,10 @@ class HeadTPDecode:
         return self.asymmetric_backend.request_id is not None
 
     @classmethod
-    def from_runner(cls, runner, options):
+    def from_runner(cls, runner, options: HeadTPConfig):
         from vllm.distributed.parallel_state import get_dp_group
-        from vllm.utils.import_utils import resolve_obj_by_qualname
         from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
-        from vllm.v1.head_tp import packed_attention_group
+        from vllm.v1.head_tp import make_decode_policy, packed_attention_group
 
         config = runner.vllm_config
         text = config.model_config.hf_text_config
@@ -82,18 +82,16 @@ class HeadTPDecode:
         if len(fa_versions) != 1 or None in fa_versions:
             raise ValueError("head_tp requires the same FA version across packed layers")
         fa_options = {"fa_version": fa_versions.pop()}
-        policy = options.get("policy_class")
-        policy = (resolve_obj_by_qualname(policy) if policy else DecodePolicy)(options)
+        policy = make_decode_policy(options)
         dp = get_dp_group()
         from vllm.v1.head_tp_admission import (
             configured_head_splits,
-            packed_request_limit,
             supported_tp_sizes,
         )
         from vllm.v1.worker.gpu.head_tp_group import GroupHeadTPDecode
 
         kv_heads = text.num_key_value_heads
-        widths = supported_tp_sizes(runner.dp_size, kv_heads, options.get("tp_sizes"))
+        widths = supported_tp_sizes(runner.dp_size, kv_heads, options.tp_sizes)
         layouts = configured_head_splits(options, kv_heads, widths)
         slots = max([kv_heads // 2, *(max(layout) for layout in layouts)])
         args = (
@@ -101,18 +99,14 @@ class HeadTPDecode:
             text.num_attention_heads,
             runner.max_model_len,
             runner.max_num_reqs,
-            int(options.get("max_context", runner.max_model_len)),
-            int(
-                options.get(
-                    "max_splits", 64 if options.get("admission") == "load" else 8
-                )
-            ),
+            options.context_limit(runner.max_model_len),
+            options.max_splits,
             policy,
             runner.dp_rank,
             dp.device_group,
             dp.cpu_group,
         )
-        limit = packed_request_limit(options)
+        limit = options.max_packed_requests
         if limit > 1:
             from vllm.v1.worker.gpu.head_tp_batch import (
                 UniformBatchDecode,

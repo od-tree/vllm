@@ -11,6 +11,7 @@ from vllm import SamplingParams
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.head_tp_storage import PackedKVCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.head_tp_config import HeadTPConfig
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
@@ -80,7 +81,7 @@ def main():
         publish_dp_lb_stats=True,
         vllm_config=config,
     )
-    coordinator = PackedKVCoordinator(engine, options)
+    coordinator = PackedKVCoordinator(engine, HeadTPConfig.from_options(options, 4))
 
     if batch:
         # The same owner and least-loaded helper hold two leases. A third

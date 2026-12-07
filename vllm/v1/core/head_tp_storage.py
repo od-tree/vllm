@@ -8,13 +8,11 @@ import torch
 import torch.distributed as dist
 
 from vllm.logger import init_logger
-from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import cdiv
 from vllm.v1 import head_tp_profile as profile
 from vllm.v1.head_tp import (
-    DecodePolicy,
     DecodeRow,
-    frontend_load_options,
+    make_decode_policy,
     packed_attention_group,
 )
 from vllm.v1.head_tp_admission import (
@@ -22,10 +20,10 @@ from vllm.v1.head_tp_admission import (
     LoadAdmission,
     RankWork,
     configured_head_splits,
-    packed_request_limit,
     shard_pages,
     supported_tp_sizes,
 )
+from vllm.v1.head_tp_config import HeadTPConfig
 from vllm.v1.kv_cache_interface import AttentionSpec, iter_layer_specs
 from vllm.v1.request import RequestStatus
 
@@ -60,7 +58,7 @@ def prefill_candidates(running, front):
 class PackedKVCoordinator:
     """Group members reserve equal page counts. Block IDs are rank-local."""
 
-    def __init__(self, engine, options):
+    def __init__(self, engine, options: HeadTPConfig):
         self.engine = engine
         self.rank = engine.dp_rank
         self.manager = engine.scheduler.kv_cache_manager
@@ -81,17 +79,14 @@ class PackedKVCoordinator:
                     spec.max_memory_usage_bytes(engine.vllm_config),
                     spec.page_size_bytes,
                 )
-        self.slot_limit = packed_request_limit(options)
+        self.slot_limit = options.max_packed_requests
         # Only packed leases bypass normal page admission. Native requests
         # already allocate and account for their state in the shared pool.
         self.state_reserve = state_blocks * self.slot_limit
         self.manager.head_tp_dense_limit = max(
             0, self.pool.num_gpu_blocks - 1 - state_blocks
         ) * self.block
-        self.limit = min(
-            self.manager.max_model_len,
-            int(options.get("max_context", self.manager.max_model_len)),
-        )
+        self.limit = options.context_limit(self.manager.max_model_len)
         if self.limit < 1 or (
             self.limit < self.manager.max_model_len
             and self.manager.head_tp_dense_limit < self.manager.max_model_len
@@ -99,13 +94,9 @@ class PackedKVCoordinator:
             raise ValueError(
                 "max_context or dense KV capacity must cover max_model_len"
             )
-        policy = options.get("policy_class")
-        self.policy = (resolve_obj_by_qualname(policy) if policy else DecodePolicy)(
-            options
-        )
-        self.admission = options.get("admission", "longest")
-        if self.admission not in ("load", "local", "longest"):
-            raise ValueError("head_tp.admission must be load, local or longest")
+        self.policy = make_decode_policy(options)
+        self.admission = options.admission
+        self.load_report_interval_s = options.load_report_interval_s
         self.world_size = engine.dp_size
         if self.admission == "load":
             spec = next(iter(iter_layer_specs(self.local.kv_cache_spec)))
@@ -115,25 +106,24 @@ class PackedKVCoordinator:
                 * (spec.head_size + spec.head_size_v)
                 * spec.dtype.itemsize
             )
-            self.cost_model = LoadAdmission(options, shard_bytes)
+            self.cost_model = LoadAdmission(options.costs, shard_bytes)
             self.tp_sizes = supported_tp_sizes(
-                self.world_size, spec.num_kv_heads, options.get("tp_sizes")
+                self.world_size, spec.num_kv_heads, options.tp_sizes
             )
         self.frontend = (
             engine.publish_dp_lb_stats
-            and frontend_load_options(engine.vllm_config) is not None
+            and options.allows_frontend(engine.vllm_config.parallel_config)
         )
         if len(groups) > 1 and not self.frontend:
             raise ValueError("Hybrid Head-TP requires internal DP load admission")
-        if options.get("head_splits") and not self.frontend:
+        if options.head_splits and not self.frontend:
             raise ValueError("asymmetric heads require internal load admission")
         if self.frontend:
             self.head_splits = configured_head_splits(
                 options, spec.num_kv_heads, self.tp_sizes
             )
             self.auto_head_split = (
-                options.get("auto_head_split", False)
-                and self.cost_model.routing != "shadow"
+                options.auto_head_split and self.cost_model.routing != "shadow"
             )
             self.manager.head_tp_offers = {}
         if self.world_size > 2 and not self.frontend:

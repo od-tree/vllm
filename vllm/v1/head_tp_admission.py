@@ -4,15 +4,9 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import combinations
-from math import isfinite
 from typing import NamedTuple
 
-
-def packed_request_limit(options):
-    limit = options.get("max_packed_requests", 1)
-    if type(limit) is not int or limit < 1:
-        raise ValueError("head_tp.max_packed_requests must be a positive integer")
-    return limit
+from vllm.v1.head_tp_config import AdmissionCosts, HeadTPConfig
 
 
 def supported_tp_sizes(
@@ -37,7 +31,13 @@ def supported_tp_sizes(
 
 def configured_head_splits(options, kv_heads, widths):
     """Opt-in unequal TP2 layouts, with counts in owner/helper order."""
-    layouts = options.get("head_splits", [])
+    if isinstance(options, HeadTPConfig):
+        layouts, auto = options.head_splits, options.auto_head_split
+    else:
+        layouts, auto = (
+            options.get("head_splits", []),
+            options.get("auto_head_split", False),
+        )
     if not isinstance(layouts, (list, tuple)):
         raise ValueError("head_tp.head_splits must be a list of head-count pairs")
     result = []
@@ -54,7 +54,6 @@ def configured_head_splits(options, kv_heads, widths):
             )
         if counts[0] != counts[1] and tuple(counts) not in result:
             result.append(tuple(counts))
-    auto = options.get("auto_head_split", False)
     if type(auto) is not bool or (auto and not result):
         raise ValueError("auto_head_split requires configured unequal head_splits")
     return tuple(result)
@@ -77,44 +76,23 @@ class AdmissionRow:
 
 
 class LoadAdmission:
-    def __init__(self, options, shard_bytes_per_token: int):
-        # Initial H100/BF16 estimates. Calibrate the full-graph overhead for
-        # the selected tile policy before using this model on another platform.
-        self.routing = options.get("routing", "joint")
-        if self.routing not in (
-            "owner_first",
-            "weighted_owner_first",
-            "legacy_owner_first",
-            "shadow",
-            "joint",
-        ):
-            raise ValueError("unknown head_tp.routing policy")
-        self.route_reservations = options.get("route_reservations", True)
-        if type(self.route_reservations) is not bool:
-            raise ValueError("head_tp.route_reservations must be a boolean")
-        self.tokens_per_us = float(options.get("kv_tokens_per_us", 1400))
-        self.overhead = float(options.get("split_overhead_us", 32))
-        self.asymmetric_extra_us = float(options.get("asymmetric_extra_us", 0))
-        bandwidth = float(options.get("migration_gbps", 8))
-        self.return_fraction = float(options.get("return_fraction", 0.0))
-        self.horizon = int(options.get("horizon", 64))
-        self.threshold = int(options.get("min_context", 0))
-        if not (
-            isfinite(self.tokens_per_us)
-            and self.tokens_per_us > 0
-            and isfinite(bandwidth)
-            and bandwidth > 0
-            and isfinite(self.overhead)
-            and self.overhead >= 0
-            and isfinite(self.asymmetric_extra_us)
-            and self.asymmetric_extra_us >= 0
-            and 0 <= self.return_fraction <= 1
-            and self.horizon >= 1
-            and self.threshold >= 0
-            and shard_bytes_per_token > 0
-        ):
+    def __init__(self, options: AdmissionCosts | dict, shard_bytes_per_token: int):
+        costs = (
+            options
+            if isinstance(options, AdmissionCosts)
+            else AdmissionCosts.from_options(options)
+        )
+        if shard_bytes_per_token <= 0:
             raise ValueError("Invalid head_tp load admission cost parameters")
-        self.copy_us_per_token = shard_bytes_per_token / (1000 * bandwidth)
+        self.routing = costs.routing
+        self.route_reservations = costs.route_reservations
+        self.tokens_per_us = costs.kv_tokens_per_us
+        self.overhead = costs.split_overhead_us
+        self.asymmetric_extra_us = costs.asymmetric_extra_us
+        self.return_fraction = costs.return_fraction
+        self.horizon = costs.horizon
+        self.threshold = costs.min_context
+        self.copy_us_per_token = shard_bytes_per_token / (1000 * costs.migration_gbps)
 
     @property
     def uses_shard_load(self) -> bool:

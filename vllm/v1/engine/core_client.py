@@ -1794,7 +1794,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             JointRouter,
             LoadAdmission,
             configured_head_splits,
-            packed_request_limit,
             supported_tp_sizes,
         )
 
@@ -1807,24 +1806,21 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             self.head_tp_sizes = supported_tp_sizes(
                 len(self.core_engines),
                 text.num_key_value_heads,
-                options.get("tp_sizes"),
+                options.tp_sizes,
             )
             self.head_splits = configured_head_splits(
                 options, text.num_key_value_heads, self.head_tp_sizes
             )
-            self.auto_head_split = options.get("auto_head_split", False)
-            self.frontend_admission = LoadAdmission(options, shard_bytes)
+            self.auto_head_split = options.auto_head_split
+            self.frontend_admission = LoadAdmission(options.costs, shard_bytes)
             if (
                 self.frontend_admission.routing != "legacy_owner_first"
                 or self.head_splits
             ):
                 self.joint_router = JointRouter(
-                    len(self.core_engines), client_index, packed_request_limit(options)
+                    len(self.core_engines), client_index, options.max_packed_requests
                 )
-            self.head_tp_limit = min(
-                vllm_config.model_config.max_model_len,
-                int(options.get("max_context", vllm_config.model_config.max_model_len)),
-            )
+            self.head_tp_limit = options.context_limit(vllm_config.model_config.max_model_len)
         self._prepared_elastic_ep: tuple[int, int] | None = None
 
         self.eng_start_index = (

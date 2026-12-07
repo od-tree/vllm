@@ -169,7 +169,7 @@ class InputProcessor:
                 sizes = supported_tp_sizes(
                     config.parallel_config.data_parallel_size,
                     config.model_config.hf_text_config.num_key_value_heads,
-                    options.get("tp_sizes"),
+                    options.tp_sizes,
                 )
                 if "head_tp_heads" in params.extra_args:
                     heads = params.extra_args["head_tp_heads"]

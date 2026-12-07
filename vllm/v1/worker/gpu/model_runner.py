@@ -850,19 +850,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
-        from vllm.v1.head_tp import decode_options, frontend_load_options
+        from vllm.v1.head_tp import decode_options
         from vllm.v1.worker.gpu.head_tp_decode import HeadTPDecode
 
         options = decode_options(self.vllm_config)
-        steps = options.get("decode_plan_window", 1) if options is not None else 1
-        if type(steps) is not int or steps < 1:
-            raise ValueError("head_tp.decode_plan_window must be a positive integer")
         self.head_tp_decode = (
             HeadTPDecode.from_runner(self, options) if options is not None else None
         )
-        if steps > 1:
+        if options is not None and options.decode_plan_window > 1:
             if (
-                frontend_load_options(self.vllm_config) is None
+                not options.allows_frontend(self.parallel_config)
                 or self.parallel_config.enable_fault_tolerance
                 or self.lora_config is not None
             ):
@@ -870,7 +867,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "head_tp.decode_plan_window requires internal load admission "
                     "without fault tolerance or LoRA"
                 )
-            self.decode_plan_window = DecodePlanWindow(steps)
+            self.decode_plan_window = DecodePlanWindow(options.decode_plan_window)
         else:
             self.decode_plan_window = None
         self.cudagraph_manager.configure_head_tp(self.head_tp_decode)
