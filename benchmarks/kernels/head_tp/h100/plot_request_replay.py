@@ -4,18 +4,21 @@
 import argparse
 import csv
 import json
+import math
 import re
 from bisect import bisect_right
 from pathlib import Path
 
 import matplotlib
 import numpy as np
-from analyze_request_replay import (
-    FROZEN_FIELDS,
-    read_events,
-    read_requests,
-    request_view,
-)
+
+if __package__:
+    from .analyze_request_replay import read_events, read_requests, request_view
+    from .replay_records import check_match
+else:
+    from analyze_request_replay import read_events, read_requests, request_view
+    from replay_records import check_match
+
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -57,13 +60,13 @@ def load_run(directory, long_min):
     return requests, origin, focused, sorted(snapshot), points
 
 
-def activity(requests, origin, times, focused, full_attention_group):
+def activity(requests, origin, times, focused, full_attention_group, dp_size):
     def cumulative(key):
         arrivals = sorted(x[key] - origin for x in requests.values())
         return np.array([bisect_right(arrivals, t) for t in times])
 
     sent, first, ended = (cumulative(k) for k in ("start", "first", "end"))
-    long_context = np.zeros((len(times), 2))
+    long_context = np.zeros((len(times), dp_size))
     unknown_long = np.zeros(len(times), dtype=int)
     for row, info in focused.items():
         r = requests[row]
@@ -90,13 +93,15 @@ def activity(requests, origin, times, focused, full_attention_group):
             unknown_long[visible] += 1
             continue
         for rank, count in zip(members, counts, strict=True):
-            if rank >= 2:
-                raise ValueError("The per-rank plot currently supports DP2 only")
+            if not 0 <= rank < dp_size:
+                raise ValueError(
+                    f"Observed rank {rank} is outside the declared DP size"
+                )
             long_context[visible, rank] += r["n"] * count / sum(counts)
     return sent - first, first - ended, ended, long_context, unknown_long
 
 
-def estimate_kv_imbalance(run, start, end, full_attention_group):
+def estimate_kv_imbalance(run, start, end, full_attention_group, dp_size):
     """Integrate visible long-request context at sampled dispatch cadence."""
     requests, origin, focused, _, counters = run
     rank_zero = counters.get(0, [])
@@ -113,7 +118,7 @@ def estimate_kv_imbalance(run, start, end, full_attention_group):
     left, right = boundaries[:-1], boundaries[1:]
     midpoint = (left + right) / 2
     _, _, _, loads, unknown = activity(
-        requests, origin, midpoint, focused, full_attention_group
+        requests, origin, midpoint, focused, full_attention_group, dp_size
     )
     estimates = np.zeros_like(midpoint)
     for (a, n0, _), (b, n1, _) in zip(rank_zero, rank_zero[1:]):
@@ -123,15 +128,16 @@ def estimate_kv_imbalance(run, start, end, full_attention_group):
     steps = float(estimates.sum())
     if steps == 0:
         return None
-    signed = loads[:, 0] - loads[:, 1]
     peak = loads.max(axis=1)
-    abs_delta = np.abs(signed)
+    abs_delta = peak - loads.min(axis=1)
     cumulative = float(estimates @ abs_delta)
     return {
         "window_s": [start, end],
         "estimated_dispatch_calls": steps,
         "absolute_kv_token_equivalent_step_sum": cumulative,
-        "signed_kv_token_equivalent_step_sum": float(estimates @ signed),
+        "signed_kv_token_equivalent_step_sum": (
+            float(estimates @ (loads[:, 0] - loads[:, 1])) if dp_size == 2 else None
+        ),
         "mean_absolute_gap_per_call": cumulative / steps,
         "peak_absolute_gap": float(abs_delta[estimates > 0].max()),
         "mean_heavier_rank_load_per_call": float(estimates @ peak) / steps,
@@ -151,6 +157,7 @@ def main():
     parser.add_argument(
         "--focus", nargs="+", type=int, help="rows to show in the Gantt panel"
     )
+    parser.add_argument("--dp-size", type=int, default=2)
     parser.add_argument("--long-min", type=int, default=65536)
     parser.add_argument("--sample-s", type=float, default=0.1)
     parser.add_argument(
@@ -163,12 +170,13 @@ def main():
         parser.error("--sample-s must be finite and positive")
     runs = [load_run(p, args.long_min) for p in (args.baseline, args.candidate)]
     left, right = runs[0][0], runs[1][0]
-    if left.keys() != right.keys() or any(
-        any(r[k] != right[row][k] for k in FROZEN_FIELDS) for row, r in left.items()
-    ):
-        raise ValueError(
-            "Runs must have the same rows, input hashes, arrivals and budgets"
-        )
+    if args.dp_size < 2:
+        parser.error("--dp-size must be at least two")
+    if left.keys() != right.keys():
+        raise ValueError("Runs must have the same completed rows")
+    for row, frozen in left.items():
+        check_match(right[row], frozen)
+    styles = ("-", "--", "-.", ":")
     focus = args.focus or sorted(runs[0][2], key=lambda n: -left[n]["n"])[:6]
     if any(row not in runs[0][2] for row in focus):
         parser.error("--focus rows must be present and meet the long-request cutoff")
@@ -195,7 +203,7 @@ def main():
         rows, origin, focused, snapshots, counters = data
         color = COLORS[i]
         waiting, active, done, long_load, unknown = activity(
-            rows, origin, times, focused, args.full_attention_group
+            rows, origin, times, focused, args.full_attention_group, args.dp_size
         )
         finish = max(r["end"] for r in rows.values()) - origin
         metrics[label] = {
@@ -211,8 +219,7 @@ def main():
                 waiting,
                 active,
                 done,
-                long_load[:, 0],
-                long_load[:, 1],
+                *long_load.T,
                 unknown,
                 strict=True,
             )
@@ -223,16 +230,18 @@ def main():
         )
         if snapshots:
             x, y = zip(*snapshots, strict=True)
-            for rank, style in enumerate(("-", "--")):
+            for rank in range(args.dp_size):
+                style = styles[rank % len(styles)]
                 ax[1].plot(
                     x,
-                    [v[rank] for v in y],
+                    [v[rank] if rank < len(v) else math.nan for v in y],
                     style,
                     marker=".",
                     color=color,
                     label=f"{label} rank {rank}",
                 )
-        for rank, style in enumerate(("-", "--")):
+        for rank in range(args.dp_size):
+            style = styles[rank % len(styles)]
             ax[2].plot(
                 times,
                 long_load[:, rank] / 1e6,
@@ -305,8 +314,7 @@ def main():
                 "awaiting_first",
                 "visible_decode",
                 "completed",
-                "long_prompt_rank0",
-                "long_prompt_rank1",
+                *(f"long_prompt_rank{rank}" for rank in range(args.dp_size)),
                 "unresolved_visible_long",
             ),
             rows_csv,
@@ -341,7 +349,9 @@ def main():
         }
         result = {
             name: {
-                label: estimate_kv_imbalance(run, a, b, args.full_attention_group)
+                label: estimate_kv_imbalance(
+                    run, a, b, args.full_attention_group, args.dp_size
+                )
                 for label, run in zip(args.labels, runs, strict=True)
             }
             for name, (a, b) in windows.items()

@@ -22,7 +22,8 @@ TRACE_SHA256 = "ffb1c265bfa69fdc554ca5bc9d4f3b53653920e142158349d642e6813960ca02
 ISSUE05_PROFILES = {
     "qwen3-1m-v1": (TRACE_SHA256, None),
     "qwen3-input-400000-v1": (
-        "9cba3efbb900580a4e52dfa77f60ad603ce3bd2831a5a8763aaeee06bda653bb", 400_000
+        "9cba3efbb900580a4e52dfa77f60ad603ce3bd2831a5a8763aaeee06bda653bb",
+        400_000,
     ),
 }
 TRACE_STEPS = 16
@@ -70,7 +71,9 @@ def read_rows(path, start, count, max_context):
         source_length = int(item["source_input"])
         expected = source_length if input_cap is None else min(source_length, input_cap)
         if length != expected or length + budget > max_context:
-            raise ValueError(f"Row {index} violates {profile} or exceeds the engine context")
+            raise ValueError(
+                f"Row {index} violates {profile} or exceeds the engine context"
+            )
         seed = f"headtp-qwen3-v1/20261122/{index}".encode()
         prompt = hashlib.shake_256(seed).digest(length * 2)
         requests.append(
@@ -196,7 +199,9 @@ def launch_nano(args, repetitions):
 
     attention_backend = os.environ.get("NANODEPLOY_GQA_ATTENTION_BACKEND", "fa3")
     if attention_backend not in ("fa3", "fa4"):
-        raise ValueError(f"Unknown NanoEngine GQA attention backend: {attention_backend}")
+        raise ValueError(
+            f"Unknown NanoEngine GQA attention backend: {attention_backend}"
+        )
     if (
         attention_backend == "fa4"
         and find_spec("nanodeploy.kernels.gqa_attention") is None
@@ -459,6 +464,51 @@ def main():
         )
         if args.kind == "torch" and args.nano_trace_steps == 0:
             parser.error("Target output budget is too short for one profiled quantum")
+    plan = [row.record() for row in rows]
+    model_config = args.model / "config.json"
+    settings = {
+        "dp_size": 1 if args.mode in ("tp", "nano") else 2,
+        "max_context": args.max_context,
+        "model_config_sha256": (
+            hashlib.sha256(model_config.read_bytes()).hexdigest()
+            if model_config.is_file()
+            else None
+        ),
+        "plan_sha256": hashlib.sha256(
+            json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "row_start": args.start,
+        "row_count": args.count,
+        "output_budget": sum(row.budget for row in rows),
+        "phase": args.phase,
+        "mode": args.mode,
+        "profile_kind": args.kind,
+        "first_output": "ray_token_batch" if args.mode == "nano" else "http_token",
+    }
+    if args.mode == "nano":
+        settings.update(
+            sp_size=2, decode_steps=args.nano_loop_count, transport=args.nano_rpc
+        )
+    else:
+        settings.update(
+            async_schedule=os.environ.get("HEADTP_ASYNC_SCHEDULING"),
+            max_num_seqs=os.environ.get("HEADTP_MAX_NUM_SEQS"),
+            capture_sizes=os.environ.get("HEADTP_CUDAGRAPH_SIZES"),
+            flash_attn_version=os.environ.get("HEADTP_FLASH_ATTN_VERSION"),
+        )
+        if args.mode == "head" and (
+            config := os.environ.get("HEADTP_ADDITIONAL_CONFIG")
+        ):
+            head_tp = json.loads(config).get("head_tp", {})
+            settings.update(
+                packed_slots=head_tp.get("max_packed_requests", 1),
+                routing=head_tp.get("routing", "joint"),
+                decode_plan_window=head_tp.get("decode_plan_window", 1),
+            )
+    args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / "run-manifest.json").write_text(
+        json.dumps({"version": 1, **settings}, indent=2) + "\n"
+    )
     if args.mode == "nano":
         launch_nano(args, repetitions)
     else:

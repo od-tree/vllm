@@ -12,7 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
-FROZEN_FIELDS = ("n", "generated", "arrival_s", "prompt_sha256")
+if __package__:
+    from .replay_records import FROZEN_FIELDS, check_match, nearest_rank, read_index
+else:
+    from replay_records import FROZEN_FIELDS, check_match, nearest_rank, read_index
+
 ROW_PATTERN = re.compile(r"frozen-(\d+)(?:-|$)")
 WALL_PATTERN = re.compile(r"\b(\d\d-\d\d \d\d:\d\d:\d\d)\b")
 SYNTHETIC_PATTERN = re.compile(
@@ -33,24 +37,19 @@ def stats(values):
     return {
         "n": len(ordered),
         "p50": median(ordered),
-        "p90": ordered[math.ceil(len(ordered) * 0.9) - 1],
+        "p90": nearest_rank(ordered, 0.9),
     }
 
 
-def read_requests(directory):
-    requests = {}
-    for line in (directory / "formal.jsonl").read_text().splitlines():
-        row = json.loads(line)
-        index = row["row"]
-        if index in requests:
-            raise ValueError(f"{directory}: duplicate row {index}")
+def read_requests(directory, *, allow_empty=False):
+    requests = read_index(directory / "formal.jsonl")
+    for index, row in requests.items():
         if not row["start"] <= row["first"] <= row["last"] <= row["end"]:
             raise ValueError(f"{directory}: invalid client timestamps for {index}")
         offsets = row.get("token_offsets_ms")
         if offsets is not None and len(offsets) != row["generated"]:
             raise ValueError(f"{directory}: incomplete token timestamps for {index}")
-        requests[index] = row
-    if not requests:
+    if not requests and not allow_empty:
         raise ValueError(f"{directory}: empty replay")
     return requests
 
@@ -185,10 +184,10 @@ def request_view(row, events, epoch):
 
 def summarize(pairs, mode, thresholds):
     values = [p[mode] for p in pairs]
-    tpot = [v["tpot_exact_ms"] for v in values if v["tpot_exact_ms"] is not None]
+    tpot = [v["tpot_exact_ms"] for v in values if v.get("tpot_exact_ms") is not None]
     return {
         "requests": len(values),
-        "ttft_ms": stats([v["ttft_ms"] for v in values]),
+        "ttft_ms": stats([v.get("ttft_ms") for v in values]),
         "tpot_ms": stats(tpot),
         "tpot_denominator": len(tpot),
         "pass_counts": {t: sum(x <= t for x in tpot) for t in thresholds},
@@ -201,6 +200,11 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--plan", type=Path, help="optional authoritative frozen plan")
+    parser.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="use --plan as the denominator and label missing completions",
+    )
     parser.add_argument("--long-min", type=int, default=65536)
     parser.add_argument("--window-s", type=float, default=10)
     parser.add_argument(
@@ -209,37 +213,47 @@ def main():
     args = parser.parse_args()
     if args.window_s <= 0 or args.long_min < 0:
         parser.error("expected positive window size and nonnegative length cutoff")
+    if args.allow_incomplete and args.plan is None:
+        parser.error("--allow-incomplete requires the authoritative --plan")
     arms = {
-        name: read_requests(getattr(args, name)) for name in ("baseline", "candidate")
+        name: read_requests(getattr(args, name), allow_empty=args.allow_incomplete)
+        for name in ("baseline", "candidate")
     }
-    if arms["baseline"].keys() != arms["candidate"].keys():
-        raise ValueError("The completed row sets differ")
-    expected = (
-        {r["row"]: r for r in json.loads(args.plan.read_text())} if args.plan else None
-    )
-    if expected is not None and expected.keys() != arms["baseline"].keys():
-        raise ValueError("The completed row set differs from the frozen plan")
+    expected = read_index(args.plan) if args.plan else arms["baseline"]
+    if not expected:
+        raise ValueError("The frozen plan is empty")
+    for name, rows in arms.items():
+        if rows.keys() - expected.keys():
+            raise ValueError(f"{name}: completed rows are absent from the frozen plan")
+        if not args.allow_incomplete and rows.keys() != expected.keys():
+            raise ValueError(f"{name}: completed rows differ from the frozen plan")
 
     events = {name: read_events(getattr(args, name)) for name in arms}
     epochs = {
-        name: min(r["scheduled"] for r in rows.values()) for name, rows in arms.items()
+        name: min(
+            (
+                r["scheduled"] - (r["arrival_s"] if args.allow_incomplete else 0)
+                for r in rows.values()
+            ),
+            default=None,
+        )
+        for name, rows in arms.items()
     }
     paired = []
-    for index, row in sorted(arms["baseline"].items()):
+    for index, row in sorted(expected.items()):
         inputs = {k: row[k] for k in FROZEN_FIELDS}
-        if any(arms["candidate"][index][k] != v for k, v in inputs.items()):
-            raise ValueError(f"Frozen input mismatch at row {index}")
-        if expected is not None and any(
-            expected[index][k] != v for k, v in inputs.items()
-        ):
-            raise ValueError(f"Frozen plan mismatch at row {index}")
         item = {"row": index, **inputs, "long": row["n"] >= args.long_min}
-        for name in arms:
-            item[name] = request_view(
-                arms[name][index], events[name][index], epochs[name]
-            )
+        for name, rows in arms.items():
+            if index not in rows:
+                item[name] = {"status": "no_completed_record"}
+                continue
+            actual = rows[index]
+            check_match(actual, row)
+            item[name] = request_view(actual, events[name][index], epochs[name])
+            if args.allow_incomplete:
+                item[name]["status"] = "completed"
         for key in ("ttft_ms", "tpot_ms", "end_to_end_ms"):
-            a, b = (item[n][key] for n in arms)
+            a, b = (item[n].get(key) for n in arms)
             item[f"delta_{key}"] = (
                 round(b - a, 3) if a is not None and b is not None else None
             )
@@ -254,11 +268,21 @@ def main():
     summaries = {}
     for group, items in groups.items():
         summaries[group] = {n: summarize(items, n, args.thresholds) for n in arms}
+        if args.allow_incomplete:
+            for name in arms:
+                summary = summaries[group][name]
+                summary["completed"] = sum(
+                    item[name]["status"] == "completed" for item in items
+                )
+                summary["planned_pass_fraction"] = {
+                    threshold: count / len(items)
+                    for threshold, count in summary["pass_counts"].items()
+                }
         transitions = {}
         for threshold in args.thresholds:
             gains = losses = 0
             for item in items:
-                a, b = (item[n]["tpot_exact_ms"] for n in arms)
+                a, b = (item[n].get("tpot_exact_ms") for n in arms)
                 if a is not None and b is not None:
                     gains += b <= threshold < a
                     losses += a <= threshold < b
@@ -284,6 +308,8 @@ def main():
         "admitted_members",
         "frontend_to_first_ms",
     )
+    if args.allow_incomplete:
+        fields += ("status",)
     with (args.out / "paired-requests.csv").open("w", newline="") as stream:
         keys = ["row", *FROZEN_FIELDS, "long"]
         columns = keys + [f"{n}_{k}" for n in arms for k in fields]
@@ -292,7 +318,7 @@ def main():
         writer.writeheader()
         for item in paired:
             flat = {k: item[k] for k in keys}
-            flat.update({f"{n}_{k}": item[n][k] for n in arms for k in fields})
+            flat.update({f"{n}_{k}": item[n].get(k) for n in arms for k in fields})
             flat.update({k: v for k, v in item.items() if k.startswith("delta_")})
             writer.writerow(flat)
 

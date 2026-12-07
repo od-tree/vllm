@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+import sys
+
 import pytest
 
+from benchmarks.kernels.head_tp.h100.analyze_request_replay import (
+    main as analyze_replay,
+)
+from benchmarks.kernels.head_tp.h100.analyze_step_timings import graph_records
 from benchmarks.kernels.head_tp.h100.summarize_kv_work import load_rank, world_size
 from benchmarks.kernels.head_tp.summarize_step_profile import summarize
 from vllm.v1.head_tp_profile import KVWork, KVWorkProfile
@@ -94,3 +101,63 @@ def test_kv_profile_distinguishes_empty_and_unclosed_rank(tmp_path):
         active.close()
     rows = load_rank(tmp_path, 1, 4)
     assert list(rows) == [7] and rows[7]["sharded_kv_head_tokens"] == 2048
+
+
+def test_incomplete_replay_counts_planned_requests_in_slo(tmp_path, monkeypatch):
+    baseline, candidate, out = (
+        tmp_path / name for name in ("base", "candidate", "out")
+    )
+    baseline.mkdir()
+    candidate.mkdir()
+    plan = [
+        dict(row=i, n=16, generated=2, arrival_s=float(i), prompt_sha256=str(i))
+        for i in range(2)
+    ]
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan))
+    complete = [
+        dict(row, scheduled=i, start=i, first=i + 0.01, last=i + 0.02, end=i + 0.02)
+        for i, row in enumerate(plan)
+    ]
+    (baseline / "formal.jsonl").write_text("\n".join(map(json.dumps, complete)))
+    (candidate / "formal.jsonl").write_text(json.dumps(complete[1]))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze_request_replay.py",
+            str(baseline),
+            str(candidate),
+            "--out",
+            str(out),
+            "--plan",
+            str(plan_path),
+            "--allow-incomplete",
+        ],
+    )
+    analyze_replay()
+    cohort = json.loads((out / "cohorts.json").read_text())["all"]["candidate"]
+    assert cohort["requests"] == 2 and cohort["completed"] == 1
+    assert cohort["planned_pass_fraction"]["20"] == 0.5
+
+
+def test_graph_join_rejects_a_repeated_launch_correlation(tmp_path):
+    trace = tmp_path / "trace.json"
+    trace.write_text(
+        json.dumps(
+            {
+                "traceEvents": [
+                    dict(
+                        ph="X",
+                        cat="cuda_runtime",
+                        name="cudaGraphLaunch",
+                        ts=ts,
+                        args={"correlation": 7},
+                    )
+                    for ts in (10, 20)
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="ambiguous graph launch"):
+        graph_records(trace)

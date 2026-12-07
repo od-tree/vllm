@@ -11,6 +11,11 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import mean, median
 
+if __package__:
+    from .replay_records import nearest_rank
+else:
+    from replay_records import nearest_rank
+
 GPU = {"kernel", "gpu_memcpy", "gpu_memset"}
 RANK = re.compile(r"^dp(\d+)_|_rank_(\d+)\.")
 SHAPE = re.compile(r"profile.replay:r\d+:b(\d+):n(\d+):p([01]):l(\d+)")
@@ -22,10 +27,6 @@ MODES = {
     "k1": "Head-TP K1",
     "k4": "Head-TP K4",
 }
-
-
-def quantile(values, fraction):
-    return sorted(values)[math.ceil(fraction * len(values)) - 1]
 
 
 def union_us(events):
@@ -83,8 +84,15 @@ def graph_records(path):
         ):
             labels[event["pid"], event["tid"]].append(event)
     graphs = []
+    seen_launches = set()
     for launch in sorted(launches, key=lambda e: e["ts"]):
-        children = nodes.get(launch["args"]["correlation"])
+        correlation = launch.get("args", {}).get("correlation")
+        if correlation is None or correlation in seen_launches:
+            raise ValueError(
+                f"{path}: missing or ambiguous graph launch correlation ID"
+            )
+        seen_launches.add(correlation)
+        children = nodes.get(correlation)
         if not children:
             continue
         first = min(e["ts"] for e in children)
@@ -133,15 +141,22 @@ def read_run(label, root):
             if match is None:
                 raise ValueError(f"Cannot identify rank in {path}")
             rank = int(next(x for x in match.groups() if x is not None))
-            assert (mode, rank) not in graphs
+            if (mode, rank) in graphs:
+                raise ValueError(f"{directory}: multiple trace files for rank {rank}")
             records = graph_records(path)
-            assert len(records) == gaps["trace_counts"][f"{mode}/{rank}"]
+            if len(records) != gaps["trace_counts"][f"{mode}/{rank}"]:
+                raise ValueError(
+                    f"{path}: trace coverage does not match the gap timeline"
+                )
             graphs[mode, rank] = records
 
     output = []
     for gap in gaps["gaps"]:
         mode, rank, index = gap["mode"], gap["rank"], gap["gap_index"]
-        first, following = graphs[mode, rank][index : index + 2]
+        records = graphs.get((mode, rank), [])
+        if not 0 <= index < len(records) - 1:
+            raise ValueError(f"{root}: missing replay interval {mode}/{rank}/{index}")
+        first, following = records[index : index + 2]
         measured_gap = following["graph_begin_us"] - first["graph_end_us"]
         if abs(measured_gap - gap["gap_us"]) > 0.1:
             where = f"{label}/{mode}/{rank}/{index}"
@@ -150,15 +165,21 @@ def read_run(label, root):
         if mode == "k4":
             kind = "reuse" if gap["next_reused"] else "refresh"
         row = {
-            "run": label, "mode": MODES.get(mode, mode), "rank": rank,
-            "trace_step": index, "gap_kind": kind,
+            "run": label,
+            "mode": MODES.get(mode, mode),
+            "rank": rank,
+            "trace_step": index,
+            "gap_kind": kind,
             "period_us": following["graph_begin_us"] - first["graph_begin_us"],
             **first,
         }
-        row.update({
-            k: v for k, v in gap.items()
-            if k.endswith("_us") and isinstance(v, (int, float))
-        })
+        row.update(
+            {
+                k: v
+                for k, v in gap.items()
+                if k.endswith("_us") and isinstance(v, (int, float))
+            }
+        )
         output.append(row)
     return fixtures, output
 
@@ -184,16 +205,12 @@ def summarize(rows):
         for metric in sorted(metrics):
             if metric in ("graph_begin_us", "graph_end_us"):
                 continue
-            samples = [
-                item[metric] / 1000
-                for item in values
-                if metric in item
-            ]
+            samples = [item[metric] / 1000 for item in values if metric in item]
             name = metric.removesuffix("_us")
             row[f"{name}_observations"] = len(samples)
             row[f"{name}_mean_ms"] = mean(samples)
             row[f"{name}_p50_ms"] = median(samples)
-            row[f"{name}_p90_ms"] = quantile(samples, .9)
+            row[f"{name}_p90_ms"] = nearest_rank(samples, 0.9)
         output.append(row)
     return output
 
@@ -218,8 +235,8 @@ def summarize_replay(path):
                 nano = [float(r[f"nano_{metric}"]) for r in selected]
                 data[f"head_mean_{metric}"] = mean(head)
                 data[f"nano_mean_{metric}"] = mean(nano)
-                data[f"head_p90_{metric}"] = quantile(head, .9)
-                data[f"nano_p90_{metric}"] = quantile(nano, .9)
+                data[f"head_p90_{metric}"] = nearest_rank(head, 0.9)
+                data[f"nano_p90_{metric}"] = nearest_rank(nano, 0.9)
                 data[f"mean_head_minus_nano_{metric}"] = mean(
                     a - b for a, b in zip(head, nano, strict=True)
                 )
@@ -234,13 +251,18 @@ def summarize_replay(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", nargs=2, action="append", required=True,
-                        metavar=("LABEL", "EXPORTED_RUN_DIR"))
+    parser.add_argument(
+        "--run",
+        nargs=2,
+        action="append",
+        required=True,
+        metavar=("LABEL", "EXPORTED_RUN_DIR"),
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--paired-csv", type=Path)
     args = parser.parse_args()
     fixtures, rows = [], []
-    for name,path in args.run:
+    for name, path in args.run:
         plans, steps = read_run(name, Path(path))
         fixtures.extend(plans)
         rows.extend(steps)
@@ -255,8 +277,14 @@ def main():
         write_csv(args.out / "replay-phase-summary.csv", replay)
     print(f"Matched {len(rows)} rank-local graph intervals in {len(fixtures)} arms.")
     for v in stats:
-        print(v["run"], v["mode"], v["rank"], v["gap_kind"], v["steps"],
-              *(round(v[f"{n}_p50_ms"], 3) for n in ("graph", "gap", "period")))
+        print(
+            v["run"],
+            v["mode"],
+            v["rank"],
+            v["gap_kind"],
+            v["steps"],
+            *(round(v[f"{n}_p50_ms"], 3) for n in ("graph", "gap", "period")),
+        )
 
 
 if __name__ == "__main__":

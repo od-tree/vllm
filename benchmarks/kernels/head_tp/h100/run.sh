@@ -91,7 +91,8 @@ else
     esac
     if [[ $mode == head ]]; then
         default_head_config='{"head_tp":{"enabled":true,"admission":"load","tile":"work","max_splits":64}}'
-        args+=(--additional-config "${HEADTP_ADDITIONAL_CONFIG:-$default_head_config}")
+        export HEADTP_ADDITIONAL_CONFIG="${HEADTP_ADDITIONAL_CONFIG:-$default_head_config}"
+        args+=(--additional-config "$HEADTP_ADDITIONAL_CONFIG")
     fi
     if [[ $phase == dummy ]]; then
         if [[ $model_type == qwen3_5_moe ]]; then

@@ -160,6 +160,13 @@ counts printed at worker shutdown. Use `VLLM_HEAD_TP_PROFILE_DIR` in separate
 diagnostic runs to measure graph gaps. Do not install the older planning
 window wrapper when using the runner option.
 
+`replay.py` writes `run-manifest.json` with the frozen plan fingerprint, output
+budget, launcher settings and first-output definition. For incomplete replay
+comparisons, give `analyze_request_replay.py` the authoritative `--plan` and
+`--allow-incomplete`. Its pass fractions then use the full planned cohort as
+the denominator. The occupancy plot accepts `--dp-size` for more than two
+workers.
+
 ### Replaying on B300
 
 Use the SM103 research build from the

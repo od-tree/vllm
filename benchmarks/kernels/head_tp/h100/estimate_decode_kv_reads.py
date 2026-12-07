@@ -11,6 +11,11 @@ import csv
 import json
 from pathlib import Path
 
+if __package__:
+    from .replay_records import context_scans, read_index
+else:
+    from replay_records import context_scans, read_index
+
 KV_DTYPE_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "int8": 1}
 
 
@@ -60,24 +65,16 @@ def read_model(config_path):
 
 
 def request_work(path, bytes_per_context_token, long_min):
-    text = path.read_text()
-    requests = (
-        json.loads(text)
-        if text.lstrip().startswith("[")
-        else [json.loads(line) for line in text.splitlines() if line.strip()]
-    )
+    requests = read_index(path)
     if not requests:
         raise ValueError("The replay is empty")
     result = {}
-    for request in requests:
-        row = request["row"]
-        if row in result:
-            raise ValueError(f"Duplicate replay row {row}")
+    for row, request in requests.items():
         prompt = positive_int(request["n"], f"row {row} input tokens")
         output = request["generated"]
         if type(output) is not int or output < 0:
             raise ValueError(f"row {row} output tokens must be a nonnegative integer")
-        scans = prompt * output + output * (output - 1) // 2
+        scans = context_scans(prompt, output)
         result[row] = {
             "row": row,
             "input_tokens": prompt,

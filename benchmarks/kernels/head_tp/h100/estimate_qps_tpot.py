@@ -8,7 +8,24 @@ from bisect import bisect_left
 from pathlib import Path
 from statistics import median
 
-MATCH_FIELDS = ("n", "generated", "prompt_sha256")
+if __package__:
+    from .replay_records import (
+        IDENTITY_FIELDS,
+        check_match,
+        context_scans,
+        iter_records,
+        nearest_rank,
+        read_index,
+    )
+else:
+    from replay_records import (
+        IDENTITY_FIELDS,
+        check_match,
+        context_scans,
+        iter_records,
+        nearest_rank,
+        read_index,
+    )
 
 
 def positive(value):
@@ -22,42 +39,36 @@ def read_anchor(path, rate, plan, reference_rate):
     seen = set()
     delays = []
     total_rows = 0
-    with path.open() as records:
-        for line in records:
-            row = json.loads(line)
-            total_rows += 1
-            index = row["row"]
-            if index not in plan:
-                continue
-            if index in seen:
-                raise ValueError(f"{path}: duplicate planned row {index}")
-            seen.add(index)
-            expected = plan[index]
-            if any(row[field] != expected[field] for field in MATCH_FIELDS):
-                raise ValueError(
-                    f"{path}: input or output budget mismatch at row {index}"
-                )
-            if not math.isclose(
-                row["arrival_s"] * rate,
-                expected["arrival_s"] * reference_rate,
-                rel_tol=1e-9,
-                abs_tol=1e-8,
-            ):
-                raise ValueError(f"{path}: arrival sequence mismatch at row {index}")
-            if row["generated"] > 1:
-                elapsed = row["last"] - row["first"]
-                if elapsed < 0 or not math.isfinite(elapsed):
-                    raise ValueError(f"{path}: invalid token timing at row {index}")
-                delays.append(1000 * elapsed / (row["generated"] - 1))
+    for row in iter_records(path):
+        total_rows += 1
+        index = row["row"]
+        if index not in plan:
+            continue
+        if index in seen:
+            raise ValueError(f"{path}: duplicate planned row {index}")
+        seen.add(index)
+        expected = plan[index]
+        check_match(row, expected, IDENTITY_FIELDS)
+        if not math.isclose(
+            row["arrival_s"] * rate,
+            expected["arrival_s"] * reference_rate,
+            rel_tol=1e-9,
+            abs_tol=1e-8,
+        ):
+            raise ValueError(f"{path}: arrival sequence mismatch at row {index}")
+        if row["generated"] > 1:
+            elapsed = row["last"] - row["first"]
+            if elapsed < 0 or not math.isfinite(elapsed):
+                raise ValueError(f"{path}: invalid token timing at row {index}")
+            delays.append(1000 * elapsed / (row["generated"] - 1))
     if seen != plan.keys() or not delays:
         raise ValueError(f"{path}: incomplete matching replay")
-    delays.sort()
     return {
         "path": str(path),
         "matching_requests": len(seen),
         "other_requests_in_replay": total_rows - len(seen),
         "tpot_p50_ms": median(delays),
-        "tpot_p90_ms": delays[math.ceil(0.9 * len(delays)) - 1],
+        "tpot_p90_ms": nearest_rank(delays, 0.9),
     }
 
 
@@ -90,16 +101,15 @@ def main():
     args = parser.parse_args()
 
     try:
-        records = json.loads(args.plan.read_text())
-        plan = {row["row"]: row for row in records}
-        if not plan or len(plan) != len(records):
-            raise ValueError("The frozen plan is empty or has duplicate rows")
+        plan = read_index(args.plan)
+        if not plan:
+            raise ValueError("The frozen plan is empty")
+        records = plan.values()
         kv = json.loads(args.kv_summary.read_text())
         total = kv["total"]
         budget = sum(row["generated"] for row in records)
         context_tokens = sum(
-            row["n"] * row["generated"] + row["generated"] * (row["generated"] - 1) // 2
-            for row in records
+            context_scans(row["n"], row["generated"]) for row in records
         )
         if (
             total["requests"] != len(plan)
