@@ -12,6 +12,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.head_tp_storage import PackedKVCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.head_tp_config import HeadTPConfig
+from vllm.v1.head_tp_layout import LayoutVersions
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
@@ -65,12 +66,16 @@ def main():
     )
     scheduler = SimpleNamespace(requests={}, running=[], kv_cache_manager=manager)
     changes = []
+    versions = LayoutVersions()
 
     def record_worker_rpc(method, args):
         assert method == "change_head_tp_layout"
+        (change,) = args
         if not batch:
-            assert rank in args[6]
-        changes.append(args[0])
+            assert rank in change.members
+        versions.check(change)
+        versions.acknowledge(change)
+        changes.append(change.action)
 
     engine = SimpleNamespace(
         scheduler=scheduler,

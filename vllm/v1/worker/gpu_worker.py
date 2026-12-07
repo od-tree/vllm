@@ -97,6 +97,7 @@ from vllm.utils.mem_utils import (
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.head_tp_layout import LayoutChange
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -1473,19 +1474,14 @@ class Worker(WorkerBase):
             and self.parallel_config.data_parallel_size > 1
         )
 
-    def change_head_tp_layout(
-        self,
-        action,
-        owner,
-        req_id,
-        packed,
-        dense,
-        position,
-        members=(),
-        head_counts=(),
-        slot=None,
-    ):
+    def change_head_tp_layout(self, change: LayoutChange) -> None:
         runner = self.model_runner
+        versions = runner.head_tp_layout_versions
+        versions.check(change)
+        action, owner, req_id = change.action, change.owner, change.request_id
+        position, slot = change.position, change.slot
+        packed, dense = list(change.packed), list(change.dense)
+        members, head_counts = change.members, change.head_counts
         backend = (
             runner.head_tp_decode
             if slot is not None
@@ -1529,6 +1525,7 @@ class Worker(WorkerBase):
                     runner.head_tp_decode.kv_group_id, index, ids, overwrite=True
                 )
         torch.cuda.synchronize()
+        versions.acknowledge(change)
 
     def set_head_tp_idle_step(self, step: Any) -> None:
         """Give an idle worker the step the scheduler just gathered."""

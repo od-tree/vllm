@@ -2,9 +2,9 @@
 """Decode admission. Costs are per full-attention layer."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from vllm.v1.head_tp_config import AdmissionCosts, HeadTPConfig
 
@@ -381,6 +381,24 @@ class RankWork(NamedTuple):
                 loads[rank] += length * n / total
 
 
+@dataclass(frozen=True)
+class RequestPlacement:
+    members: tuple[int, ...]
+    head_counts: tuple[int, ...]
+    pages: tuple[int, ...]
+    state: Literal["local", "packed", "wait_for_pages", "wait_for_group"]
+
+
+@dataclass(frozen=True)
+class PendingReservation:
+    ticket: int
+    members: tuple[int, ...]
+    length: int
+    pages: tuple[int, ...]
+    counts: tuple[int, ...]
+    token_budget: int
+
+
 class JointRouter:
     """Frontend view of rank demand and this client's unacknowledged arrivals."""
 
@@ -389,10 +407,7 @@ class JointRouter:
         self.client = client
         self.revisions = [-1] * world
         self.snapshots = [RankWork(0, 0, (), -1, -1)] * world
-        self.pending: dict[
-            str,
-            tuple[int, tuple[int, ...], int, tuple[int, ...], tuple[int, ...], int],
-        ] = {}
+        self.pending: dict[str, PendingReservation] = {}
         self.by_ticket: dict[int, str] = {}
         self.extra_work = [0.0] * world
         self.extra_pages = [0] * world
@@ -403,26 +418,22 @@ class JointRouter:
     def observe(self, rank, revision, report):
         if revision <= self.revisions[rank]:
             return
-        self.revisions[rank] = revision
         work = RankWork(*report)
+        if work.block_size and self.block_size not in (0, work.block_size):
+            raise ValueError("Request-level TP ranks reported different KV page sizes")
+        self.revisions[rank] = revision
         if work.block_size and not self.block_size:
             self.block_size = work.block_size
             for rid, entry in self.pending.items():
-                ticket, members, length, pages, counts, budget = entry
-                if budget:
-                    actual_pages = shard_pages(budget, self.block_size, counts)
+                if entry.token_budget:
+                    actual_pages = shard_pages(
+                        entry.token_budget, self.block_size, entry.counts
+                    )
                     for rank, old, new in zip(
-                        members, pages, actual_pages, strict=True
+                        entry.members, entry.pages, actual_pages, strict=True
                     ):
                         self.extra_pages[rank] += new - old
-                    self.pending[rid] = (
-                        ticket,
-                        members,
-                        length,
-                        actual_pages,
-                        counts,
-                        budget,
-                    )
+                    self.pending[rid] = replace(entry, pages=actual_pages)
         self.snapshots[rank] = work
         for client, ticket in work.tickets:
             if (
@@ -436,7 +447,7 @@ class JointRouter:
         pages = (pages,) * len(members) if isinstance(pages, int) else pages
         self.release(request_id)
         self.next_ticket += 1
-        self.pending[request_id] = (
+        entry = PendingReservation(
             self.next_ticket,
             members,
             length,
@@ -444,22 +455,25 @@ class JointRouter:
             counts,
             token_budget,
         )
+        self.pending[request_id] = entry
         self.by_ticket[self.next_ticket] = request_id
-        self._adjust(members, length, pages, counts, 1)
+        self._adjust(entry, 1)
         return self.next_ticket
 
     def release(self, request_id):
         entry = self.pending.pop(request_id, None)
         if entry is not None:
-            ticket, members, length, pages, counts, _ = entry
-            del self.by_ticket[ticket]
-            self._adjust(members, length, pages, counts, -1)
+            del self.by_ticket[entry.ticket]
+            self._adjust(entry, -1)
 
-    def _adjust(self, members, length, pages, counts, sign):
-        for rank, n, reserved in zip(members, counts, pages, strict=True):
-            self.extra_work[rank] += sign * length * n / sum(counts)
+    def _adjust(self, entry: PendingReservation, sign: int):
+        total = sum(entry.counts)
+        for rank, n, reserved in zip(
+            entry.members, entry.counts, entry.pages, strict=True
+        ):
+            self.extra_work[rank] += sign * entry.length * n / total
             self.extra_pages[rank] += sign * reserved
-            self.extra_leases[rank] += sign * (len(members) > 1)
+            self.extra_leases[rank] += sign * (len(entry.members) > 1)
 
     def view(self):
         loads = self.extra_work.copy()
@@ -488,7 +502,7 @@ class JointRouter:
         token_budget: int,
         block_size: int,
         required: bool,
-    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    ) -> RequestPlacement:
         """Choose the owner and layout from the same placement snapshot."""
         loads, available, free = self.view()
         capacity = [work.capacity for work in self.snapshots]
@@ -508,22 +522,35 @@ class JointRouter:
             required=required,
         )
         if members:
-            return members, counts
+            return RequestPlacement(
+                members,
+                counts,
+                shard_pages(token_budget, block_size, counts or (1,) * len(members)),
+                "packed" if len(members) > 1 else "local",
+            )
+        local_pages = shard_pages(token_budget, block_size, (1,))
         if pinned is not None or policy.routing not in ("joint", "shadow"):
-            return (pinned if pinned is not None else owner_order[0],), ()
+            owner = pinned if pinned is not None else owner_order[0]
+            return RequestPlacement(
+                (owner,),
+                (),
+                local_pages,
+                "wait_for_group" if required else "wait_for_pages",
+            )
 
         # If all options are temporarily blocked, prefer an owner that can
         # eventually serve the whole request without a lease.
-        local_pages = (token_budget + block_size - 1) // block_size
         if not required and 1 in widths:
             local = [
-                r for r in owner_order if capacity[r] < 0 or capacity[r] >= local_pages
+                r
+                for r in owner_order
+                if capacity[r] < 0 or capacity[r] >= local_pages[0]
             ]
             if local:
                 owner = min(
-                    local, key=lambda r: (max(0, local_pages - free[r]), loads[r])
+                    local, key=lambda r: (max(0, local_pages[0] - free[r]), loads[r])
                 )
-                return (owner,), ()
+                return RequestPlacement((owner,), (), local_pages, "wait_for_pages")
 
         # A forced or capacity-mandated split can wait at a viable owner.
         # No helper is tentatively charged until there is an executable plan.
@@ -542,4 +569,5 @@ class JointRouter:
             block_size=block_size,
             required=True,
         )
-        return (members[0] if members else owner_order[0],), ()
+        owner = members[0] if members else owner_order[0]
+        return RequestPlacement((owner,), (), local_pages, "wait_for_group")

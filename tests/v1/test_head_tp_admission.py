@@ -256,7 +256,7 @@ def test_joint_pages_and_local_execution_while_helping():
 
 
 def test_new_request_can_choose_local_owner_before_binding():
-    from vllm.v1.head_tp_admission import JointRouter, RankWork
+    from vllm.v1.head_tp_admission import JointRouter, RankWork, RequestPlacement
 
     policy = LoadAdmission({}, 1024)
     router = JointRouter(2, client=0, max_packed_requests=2)
@@ -271,19 +271,31 @@ def test_new_request_can_choose_local_owner_before_binding():
         required=False,
     )
     assert router.place_request(policy, 995_596, (1, 2), pinned=None, **params) == (
-        (1,),
-        (),
+        RequestPlacement((1,), (), (779,), "local")
     )
     assert router.place_request(policy, 995_596, (1, 2), pinned=0, **params) == (
-        (0,),
-        (),
+        RequestPlacement((0,), (), (779,), "wait_for_pages")
     )
 
     router.observe(1, 2, RankWork(216_561, 0, (), 300, 1802, block_size=1280))
     assert router.place_request(policy, 995_596, (1, 2), pinned=None, **params) == (
-        (1,),
-        (),
+        RequestPlacement((1,), (), (779,), "wait_for_pages")
     )
+
+
+def test_stale_drop_cannot_release_a_reused_slot():
+    from vllm.v1.head_tp_layout import LayoutChange, LayoutVersions
+
+    versions = LayoutVersions()
+    pack = LayoutChange("pack", 0, "first", 1, (2,), (), 0, (0, 1), (), 0)
+    drop = replace(pack, action="drop")
+    new = replace(pack, request_id="second", generation=2)
+    for change in (pack, drop, new):
+        versions.check(change)
+        versions.acknowledge(change)
+    with pytest.raises(RuntimeError, match="generation"):
+        versions.check(drop)
+    versions.check(replace(new, action="drop"))
 
 
 def test_joint_equal_peak_keeps_native_queue_order_for_local_candidate():

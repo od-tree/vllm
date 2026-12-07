@@ -72,6 +72,7 @@ from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1 import head_tp_profile as profile
+from vllm.v1.head_tp_layout import LayoutVersions
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -338,6 +339,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.replay_profile = profile.ReplayProfile() if profile.DIRECTORY else None
         self.profile_dp_call = 0
         self.decode_plan_window: DecodePlanWindow | None = None
+        self.head_tp_layout_versions = LayoutVersions()
         self.kv_work_profile = (
             profile.KVWorkProfile(self.dp_rank)
             if profile.KV_DIRECTORY

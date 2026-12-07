@@ -1881,7 +1881,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             "legacy_owner_first",
         ):
             pinned = native_order[0]
-        members, counts = router.place_request(
+        placement = router.place_request(
             policy,
             length,
             sizes,
@@ -1894,20 +1894,24 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             required=bool(width),
         )
         if policy.routing == "shadow":
-            logger.info("Head-TP shadow id=%s members=%s", request.request_id, members)
+            logger.info(
+                "Request-level TP shadow id=%s members=%s state=%s",
+                request.request_id, placement.members, placement.state,
+            )
         else:
-            request.head_tp_members = members
-            request.head_tp_head_counts = counts
+            request.head_tp_members = placement.members
+            request.head_tp_head_counts = placement.head_counts
+            logger.debug(
+                "Request-level TP proposal id=%s members=%s pages=%s state=%s",
+                request.request_id, placement.members, placement.pages, placement.state,
+            )
             if policy.route_reservations:
-                from vllm.v1.head_tp_admission import shard_pages
-
-                pages = shard_pages(budget, block, counts or (1,) * len(members))
                 request.head_tp_ticket = router.reserve(
                     request.request_id,
-                    members,
+                    placement.members,
                     length,
-                    pages,
-                    counts,
+                    placement.pages,
+                    placement.head_counts,
                     token_budget=budget,
                 )
 

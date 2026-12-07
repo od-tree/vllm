@@ -3,6 +3,7 @@
 
 import json
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -24,6 +25,7 @@ from vllm.v1.head_tp_admission import (
     supported_tp_sizes,
 )
 from vllm.v1.head_tp_config import HeadTPConfig
+from vllm.v1.head_tp_layout import LayoutAction, LayoutChange
 from vllm.v1.kv_cache_interface import AttentionSpec, iter_layer_specs
 from vllm.v1.request import RequestStatus
 
@@ -41,6 +43,24 @@ class Lease:
     slot: int = -1
 
 
+class AdmissionOffer(NamedTuple):
+    request_id: str
+    token_budget: int
+    required: bool
+    length: int
+    width: int | None
+    preferred: tuple[int, ...]
+    forced_heads: tuple[int, ...]
+    proposed_heads: tuple[int, ...]
+
+
+class AdmissionSnapshot(NamedTuple):
+    live_slots: list[bool]
+    offers: list[AdmissionOffer]
+    free_pages: int
+    work: RankWork | int
+
+
 def prefill_candidates(running, front):
     """Keep decode rows out of selection, but restore a preempted packed owner."""
     candidates = [
@@ -56,7 +76,7 @@ def prefill_candidates(running, front):
 
 
 class PackedKVCoordinator:
-    """Group members reserve equal page counts. Block IDs are rank-local."""
+    """Own physical leases and publish rank-local block IDs to workers."""
 
     def __init__(self, engine, options: HeadTPConfig):
         self.engine = engine
@@ -131,6 +151,7 @@ class PackedKVCoordinator:
         if self.slot_limit > 1 and not self.frontend:
             raise ValueError("batched head shards require internal load admission")
         self.leases = [Lease() for _ in range(self.world_size * self.slot_limit)]
+        self.lease_generations = [0] * len(self.leases)
         self.step = 0
         self.local_fallbacks: set[str] = set()
 
@@ -239,7 +260,7 @@ class PackedKVCoordinator:
                     self.manager.max_model_len, req.num_prompt_tokens + req.max_tokens
                 )
             )
-            candidate = (
+            candidate = AdmissionOffer(
                 req_id,
                 bound,
                 required,
@@ -254,9 +275,9 @@ class PackedKVCoordinator:
                 req.head_tp_head_counts,
             )
             candidates.append(candidate)
-        candidates.sort(key=lambda c: (not c[2], -c[3]))
+        candidates.sort(key=lambda offer: (not offer.required, -offer.length))
         offers = candidates[: self.slot_limit]
-        selected = {c[0] for c in offers}
+        selected = {offer.request_id for offer in offers}
         # Pass unselected optional prefills back to native scheduling immediately.
         # Mandatory ones remain queued until capacity and a lease are available.
         for req_id in list(pending):
@@ -275,24 +296,28 @@ class PackedKVCoordinator:
                 max(r.num_prompt_tokens, r.num_computed_tokens) for r in sched.running
             )
         )
-        states = self.gather(
-            (
+        reports = self.gather(
+            AdmissionSnapshot(
                 [self._has_live_owner(i) for i in self._owned_slots()],
                 offers,
                 self.pool.get_num_free_blocks() - self.state_reserve,
                 context,
             )
         )
-        free = [state[2] for state in states]
+        states = [
+            AdmissionSnapshot(live, [AdmissionOffer(*offer) for offer in offers], free, work)
+            for live, offers, free, work in reports
+        ]
+        free = [state.free_pages for state in states]
         if weighted:
             loads = [0.0] * self.world_size
             for owner, state in enumerate(states):
-                RankWork(*state[3]).distribute(loads, owner)
+                RankWork(*state.work).distribute(loads, owner)
         else:
-            loads = [state[3] for state in states]
+            loads = [state.work for state in states]
         for slot, lease in enumerate(self.leases):
             owner, local_slot = divmod(slot, self.slot_limit)
-            if lease.request is not None and not states[owner][0][local_slot]:
+            if lease.request is not None and not states[owner].live_slots[local_slot]:
                 self._publish("drop", owner, lease, [], 0)
                 self.pool.free_blocks(lease.blocks)
                 for rank, pages in zip(lease.members, lease.member_pages, strict=True):
@@ -306,9 +331,9 @@ class PackedKVCoordinator:
                         self.manager.packed_capacity = 0
 
         offers = [
-            (owner, c)
-            for owner, (_, choices, _, _) in enumerate(states)
-            for c in choices
+            (owner, offer)
+            for owner, state in enumerate(states)
+            for offer in state.offers
         ]
         for owner, (
             req_id,
@@ -319,7 +344,9 @@ class PackedKVCoordinator:
             preferred,
             forced,
             proposed_counts,
-        ) in sorted(offers, key=lambda item: (not item[1][2], -item[1][3], item[0])):
+        ) in sorted(
+            offers, key=lambda item: (not item[1].required, -item[1].length, item[0])
+        ):
             if owner == self.rank and not required:
                 pending.pop(req_id, None)
                 local_request = sched.requests[req_id]
@@ -735,36 +762,35 @@ class PackedKVCoordinator:
         self.local.req_to_blocks[req] = blocks
         self.local.num_cached_block[req] = 0
 
-    def _publish(self, action, owner, lease, dense, pos):
+    def _publish(
+        self, action: LayoutAction, owner: int, lease: Lease, dense, pos: int
+    ):
+        slot = lease.slot if self.slot_limit > 1 else None
+        key = owner if slot is None else slot
+        if action == "pack":
+            self.lease_generations[key] += 1
         if self.slot_limit == 1 and lease.members and self.rank not in lease.members:
             return
-        packed_ids = [b.block_id for b in lease.blocks]
-        dense_ids = [b.block_id for b in dense]
-        self.engine.collective_rpc(
-            "change_head_tp_layout",
-            args=(
-                action,
-                owner,
-                lease.request,
-                packed_ids,
-                dense_ids,
-                pos,
-                lease.members,
-                *(
-                    (lease.head_counts, lease.slot)
-                    if self.slot_limit > 1
-                    else (lease.head_counts,)
-                    if lease.head_counts
-                    else ()
-                ),
-            ),
+        assert lease.request is not None
+        change = LayoutChange(
+            action=action,
+            owner=owner,
+            request_id=lease.request,
+            generation=self.lease_generations[key],
+            packed=tuple(b.block_id for b in lease.blocks),
+            dense=tuple(b.block_id for b in dense),
+            position=pos,
+            members=lease.members,
+            head_counts=lease.head_counts,
+            slot=slot,
         )
-        log = logger.debug if action == "grow" and len(packed_ids) < 2 else logger.info
+        self.engine.collective_rpc("change_head_tp_layout", args=(change,))
+        log = logger.debug if action == "grow" and len(change.packed) < 2 else logger.info
         log(
-            "head-TP %s owner=%d rank=%d position=%d physical_pages=%d",
+            "Request-level TP %s owner=%d rank=%d position=%d physical_pages=%d",
             action,
             owner,
             self.rank,
             pos,
-            len(packed_ids),
+            len(change.packed),
         )
