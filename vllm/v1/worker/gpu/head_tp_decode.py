@@ -581,6 +581,10 @@ class HeadTPDecode:
         cu = torch.arange(heads + 1, device=self.device, dtype=torch.int32) * nq
         length = pos + nq
         page_table = address[: cdiv(length, self.block)].T.contiguous()
+        if page_table.stride(-1) != 1:
+            # PyTorch ignores the strides of size-one dimensions when testing
+            # contiguity. The paged FlashAttention ABI checks the stride itself.
+            page_table = page_table.clone(memory_format=torch.contiguous_format)
         if self.kernel_page_offsets is not None:
             page_table = expand_head_pages(
                 page_table, self.kernel_page_offsets, length, self.kernel_page_size
