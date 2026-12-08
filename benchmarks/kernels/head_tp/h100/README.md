@@ -175,6 +175,14 @@ quantum server using `--reference` and `--check-contention`. Verify that
 the engine's shutdown log contains quanta longer than one step before
 interpreting a performance comparison.
 
+For the Qwen3.5 FA3 prefill regression with 1,280-token physical pages, run
+`check_serving.py --model qwen35 --prompt-length 1279 --output-tokens 64
+--head-counts 1 1 --compare-isolated --save reciprocal.json`. This pairs
+the 1,279-token packed request on rank 0 with a 26-token packed request
+on rank 1. Repeat with `--mixed-packed-prefill --save mixed.json` to keep
+the short request local. Run both at plan window 1 and worker quantum 1
+before enabling either optimization.
+
 ### Replaying on B300
 
 Use the SM103 research build from the

@@ -30,7 +30,19 @@ def generate(url, model, rank, prompt, extra=None, *, output_tokens=12):
         result = json.load(response)
     assert result["usage"]["completion_tokens"] == output_tokens
     data = result["choices"][0]["logprobs"]
+    assert all(math.isfinite(score) for score in data["token_logprobs"]), data
     return {"tokens": data["tokens"], "logprobs": data["token_logprobs"]}
+
+
+def compare(run, reference, atol):
+    assert run["tokens"] == reference["tokens"], (run, reference)
+    assert all(math.isfinite(score) for score in reference["logprobs"]), reference
+    worst = max(
+        abs(a - b)
+        for a, b in zip(run["logprobs"], reference["logprobs"], strict=True)
+    )
+    assert worst <= atol, worst
+    return worst
 
 
 def main():
@@ -41,7 +53,17 @@ def main():
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--prompt-length", type=int, default=253)
     parser.add_argument("--output-tokens", type=int, default=12)
+    parser.add_argument(
+        "--mixed-packed-prefill",
+        action="store_true",
+        help="force rank 0 to split its prompt and keep rank 1's prompt local",
+    )
     parser.add_argument("--logprob-atol", type=float, default=0.005)
+    parser.add_argument(
+        "--compare-isolated",
+        action="store_true",
+        help="compare concurrent greedy output to the same requests in isolation",
+    )
     parser.add_argument(
         "--check-contention",
         action="store_true",
@@ -57,9 +79,12 @@ def main():
     args = parser.parse_args()
     if args.output_tokens < 1:
         parser.error("--output-tokens must be positive")
+    if args.mixed_packed_prefill and not args.head_counts:
+        parser.error("--mixed-packed-prefill requires --head-counts")
     extra = (
         {"vllm_xargs": {"head_tp_heads": args.head_counts}} if args.head_counts else {}
     )
+    rank_options = (extra, None if args.mixed_packed_prefill else extra)
 
     if args.check_contention and not args.reference:
         parser.error("--check-contention requires a matching native --reference")
@@ -82,7 +107,7 @@ def main():
                 args.model,
                 i,
                 p,
-                extra,
+                rank_options[i],
                 output_tokens=args.output_tokens,
             )
             for i, p in enumerate(prompts)
@@ -96,25 +121,23 @@ def main():
                 args.model,
                 rank,
                 prompts[rank],
-                extra,
+                rank_options[rank],
                 output_tokens=args.output_tokens,
             )
         )
     args.save.write_text(json.dumps(records, indent=2))
+    if args.compare_isolated:
+        worst = max(
+            compare(records[rank], records[3 - rank], args.logprob_atol)
+            for rank in (0, 1)
+        )
+        print(f"Concurrent and isolated outputs matched (max logprob diff {worst:.6g})")
     if args.reference:
         baseline = json.loads(args.reference.read_text())
-        worst = 0.0
-        for run, ref in zip(records, baseline, strict=True):
-            assert run["tokens"] == ref["tokens"], (run, ref)
-            assert all(math.isfinite(x) for x in run["logprobs"] + ref["logprobs"])
-            worst = max(
-                worst,
-                *(
-                    abs(x - y)
-                    for x, y in zip(run["logprobs"], ref["logprobs"], strict=True)
-                ),
-            )
-        assert worst <= args.logprob_atol, worst
+        worst = max(
+            compare(run, ref, args.logprob_atol)
+            for run, ref in zip(records, baseline, strict=True)
+        )
         print(f"Greedy tokens match; maximum logprob difference {worst:.6g}")
 
         if args.check_contention:

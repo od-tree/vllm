@@ -19,10 +19,20 @@ class LayoutChange:
     members: tuple[int, ...]
     head_counts: tuple[int, ...]
     slot: int | None
+    grown_pages: int = 0
 
     @property
     def key(self) -> int:
         return self.owner if self.slot is None else self.slot
+
+    @property
+    def new_packed_blocks(self) -> tuple[int, ...]:
+        """Physical blocks acquired for this transition, before any KV writes."""
+        if self.action == "pack":
+            return self.packed
+        if self.action == "grow" and self.grown_pages:
+            return self.packed[-self.grown_pages :]
+        return ()
 
 
 class LayoutVersions:

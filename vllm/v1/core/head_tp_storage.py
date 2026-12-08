@@ -305,7 +305,9 @@ class PackedKVCoordinator:
             )
         )
         states = [
-            AdmissionSnapshot(live, [AdmissionOffer(*offer) for offer in offers], free, work)
+            AdmissionSnapshot(
+                live, [AdmissionOffer(*offer) for offer in offers], free, work
+            )
             for live, offers, free, work in reports
         ]
         free = [state.free_pages for state in states]
@@ -704,7 +706,14 @@ class PackedKVCoordinator:
                 if self.rank == owner and fresh
                 else []
             )
-            self._publish("pack" if fresh else "grow", owner, lease, dense, pos)
+            self._publish(
+                "pack" if fresh else "grow",
+                owner,
+                lease,
+                dense,
+                pos,
+                grown_pages=0 if fresh else delta,
+            )
             if self.rank == owner and fresh:
                 self._replace_local(req, [self.pool.null_block] * cdiv(pos, self.block))
                 self.pool.free_blocks(reversed(dense))
@@ -763,7 +772,14 @@ class PackedKVCoordinator:
         self.local.num_cached_block[req] = 0
 
     def _publish(
-        self, action: LayoutAction, owner: int, lease: Lease, dense, pos: int
+        self,
+        action: LayoutAction,
+        owner: int,
+        lease: Lease,
+        dense,
+        pos: int,
+        *,
+        grown_pages: int = 0,
     ):
         slot = lease.slot if self.slot_limit > 1 else None
         key = owner if slot is None else slot
@@ -783,9 +799,12 @@ class PackedKVCoordinator:
             members=lease.members,
             head_counts=lease.head_counts,
             slot=slot,
+            grown_pages=grown_pages,
         )
         self.engine.collective_rpc("change_head_tp_layout", args=(change,))
-        log = logger.debug if action == "grow" and len(change.packed) < 2 else logger.info
+        log = (
+            logger.debug if action == "grow" and len(change.packed) < 2 else logger.info
+        )
         log(
             "Request-level TP %s owner=%d rank=%d position=%d physical_pages=%d",
             action,

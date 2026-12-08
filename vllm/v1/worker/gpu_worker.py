@@ -1482,6 +1482,12 @@ class Worker(WorkerBase):
         position, slot = change.position, change.slot
         packed, dense = list(change.packed), list(change.dense)
         members, head_counts = change.members, change.head_counts
+        # Packed leases allocate from the same pool as native attention and GDN
+        # state, but bypass SchedulerOutput.new_block_ids_to_zero. Clear new
+        # blocks before a migration or a backend read of unused tile lanes.
+        new_blocks = change.new_packed_blocks
+        if runner.kv_block_zeroer is not None and new_blocks:
+            runner.kv_block_zeroer.zero_block_ids(list(new_blocks))
         backend = (
             runner.head_tp_decode
             if slot is not None
